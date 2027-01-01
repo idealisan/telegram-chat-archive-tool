@@ -1,6 +1,7 @@
 """Core downloader for tg-down."""
 
 import asyncio
+import errno
 import mimetypes
 import shutil
 import sys
@@ -13,12 +14,26 @@ from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.tl.types import (
     Channel,
     Chat,
+    InputPhotoFileLocation,
     Message,
     MessageMediaDocument,
     MessageMediaPhoto,
     MessageService,
+    PhotoCachedSize,
+    PhotoPathSize,
+    PhotoSize,
+    PhotoSizeEmpty,
+    PhotoSizeProgressive,
+    PhotoStrippedSize,
     User,
+    VideoSize,
 )
+from telethon.utils import stripped_photo_to_jpg
+
+try:
+    from telethon.client.downloads import _CdnRedirect
+except ImportError:  # pragma: no cover - private Telethon symbol
+    _CdnRedirect = None
 
 import db
 import utils
@@ -149,26 +164,39 @@ def _make_progress_callback(total: int | None, filename: str):
     return callback
 
 
+def _disk_limits(cfg: dict) -> tuple[float, float]:
+    return (
+        float(cfg.get("min_free_space_percent", 10) or 10),
+        float(cfg.get("min_free_space_gb", 0) or 0),
+    )
+
+
+def _disk_space_ok(media_dir: str, cfg: dict) -> bool:
+    min_percent, min_gb = _disk_limits(cfg)
+    return utils.disk_space_ok(media_dir, min_percent, min_gb)
+
+
 async def _wait_for_disk_space(
     media_dir: str,
-    min_gb: float,
+    cfg: dict,
     poll_seconds: int = _DISK_POLL_SECONDS,
 ) -> None:
-    """Wait until free space is back above *min_gb*, polling periodically.
+    """Wait until reserved free space is available, polling periodically.
 
     Called whenever the disk fills up mid-run (main loop and repair pass):
     downloads pause here and resume automatically once space is freed,
     instead of aborting and requiring a manual rerun.
     """
+    min_percent, min_gb = _disk_limits(cfg)
     while True:
-        free = utils.free_space_gb(media_dir)
-        if free >= min_gb:
+        if utils.disk_space_ok(media_dir, min_percent, min_gb):
             return
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         print(
-            f"[DISK] {stamp} Low disk space: {free:.2f} GB free, "
-            f"need {min_gb} GB. Downloads paused — rechecking in "
-            f"{poll_seconds}s … (Ctrl+C to abort)",
+            f"[DISK] {stamp} Low disk space: "
+            f"{utils.disk_space_summary(media_dir, min_percent, min_gb)}. "
+            f"Downloads paused — rechecking in {poll_seconds}s … "
+            f"(Ctrl+C to abort)",
             flush=True,
         )
         await asyncio.sleep(poll_seconds)
@@ -343,7 +371,21 @@ def _get_existing_media_path(
         existing_path,
         cfg.get("search_paths", []),
     )
-    return existing_path if resolved else None
+    if not resolved:
+        return None
+
+    # Reject previously saved photo thumbnails / truncated files so the
+    # repair and reuse paths fetch the real media again.
+    try:
+        known_size = _resolve_download_source(message).known_size
+        actual = resolved.stat().st_size
+        if actual <= 0:
+            return None
+        if known_size is not None and actual != known_size:
+            return None
+    except Exception:
+        pass
+    return existing_path
 
 
 async def _expand_grouped_messages(client, peer, message, cfg: dict) -> list[Message]:
@@ -372,9 +414,139 @@ async def _expand_grouped_messages(client, peer, message, cfg: dict) -> list[Mes
     return [grouped_messages[msg_id] for msg_id in sorted(grouped_messages)]
 
 
-async def _download_sequential_resumable(client, message, tmp_path: Path, known_size, progress_cb):
+def _photo_size_rank(size) -> tuple[int, int]:
+    """Rank Telegram photo sizes the same way Telethon's download_media does."""
+    if isinstance(size, PhotoStrippedSize):
+        return 1, len(size.bytes)
+    if isinstance(size, PhotoCachedSize):
+        return 1, len(size.bytes)
+    if isinstance(size, PhotoSize):
+        return 1, size.size
+    if isinstance(size, PhotoSizeProgressive):
+        return 1, max(size.sizes) if size.sizes else 0
+    if isinstance(size, VideoSize):
+        return 2, size.size or 0
+    return 0, 0
+
+
+def _select_best_photo_size(photo):
+    """Return the largest downloadable photo/video size, skipping path outlines."""
+    thumbs = [
+        size
+        for size in list(getattr(photo, "sizes", None) or [])
+        + list(getattr(photo, "video_sizes", None) or [])
+        if not isinstance(size, (PhotoPathSize, PhotoSizeEmpty))
+    ]
+    if not thumbs:
+        return None
+    return max(thumbs, key=_photo_size_rank)
+
+
+def _photo_size_bytes(size) -> int | None:
+    if isinstance(size, PhotoSize):
+        return size.size
+    if isinstance(size, PhotoSizeProgressive):
+        return max(size.sizes) if size.sizes else None
+    if isinstance(size, VideoSize):
+        return size.size
+    if isinstance(size, PhotoCachedSize):
+        return len(size.bytes)
+    if isinstance(size, PhotoStrippedSize):
+        data = stripped_photo_to_jpg(size.bytes)
+        return len(data)
+    return None
+
+
+def _resolve_download_source(message) -> SimpleNamespace:
+    """Pick the Telethon file handle, expected size and extension for *message*.
+
+    Photos must not be passed straight to iter_download(message): Telethon
+    then uses photo.sizes[-1], which is often a stripped thumbnail.
+    """
+    media = getattr(message, "media", None)
+    if isinstance(media, MessageMediaPhoto) and getattr(media, "photo", None):
+        photo = media.photo
+        size = _select_best_photo_size(photo)
+        if size is None:
+            raise ValueError("photo has no downloadable size")
+        ext = ".mp4" if isinstance(size, VideoSize) else ".jpg"
+        known_size = _photo_size_bytes(size)
+        if isinstance(size, (PhotoCachedSize, PhotoStrippedSize)):
+            payload = (
+                stripped_photo_to_jpg(size.bytes)
+                if isinstance(size, PhotoStrippedSize)
+                else size.bytes
+            )
+            return SimpleNamespace(
+                file=None,
+                known_size=len(payload),
+                ext=ext,
+                inline_bytes=payload,
+            )
+        location = InputPhotoFileLocation(
+            id=photo.id,
+            access_hash=photo.access_hash,
+            file_reference=photo.file_reference,
+            thumb_size=size.type,
+        )
+        return SimpleNamespace(
+            file=location,
+            known_size=known_size,
+            ext=ext,
+            inline_bytes=None,
+            dc_id=getattr(photo, "dc_id", None),
+        )
+
+    known_size = None
+    if isinstance(media, MessageMediaDocument) and media.document:
+        known_size = getattr(media.document, "size", None)
+    return SimpleNamespace(
+        file=message,
+        known_size=known_size,
+        ext="",
+        inline_bytes=None,
+        dc_id=None,
+    )
+
+
+def _is_cdn_redirect(exc: BaseException) -> bool:
+    if _CdnRedirect is not None and isinstance(exc, _CdnRedirect):
+        return True
+    return type(exc).__name__ == "_CdnRedirect"
+
+
+def _assert_download_complete(tmp_path: Path, known_size: int | None, received: int | None) -> None:
+    if not tmp_path.exists():
+        raise IOError("download produced no file")
+    actual = tmp_path.stat().st_size
+    if actual <= 0:
+        raise IOError("download produced an empty file")
+    if known_size is not None and actual != known_size:
+        raise IOError(f"incomplete download: got {actual} bytes, expected {known_size}")
+    if received is not None and known_size is not None and received != known_size:
+        raise IOError(
+            f"incomplete download: received {received} bytes, expected {known_size}"
+        )
+
+
+async def _download_via_telethon_media(client, message, tmp_path: Path, progress_cb) -> int:
+    """Official download path: largest photo size, CDN decrypt, file-ref refresh."""
+    if tmp_path.exists():
+        tmp_path.unlink()
+    result = await client.download_media(
+        message,
+        file=str(tmp_path),
+        progress_callback=progress_cb,
+    )
+    if not tmp_path.exists():
+        raise IOError(f"download_media wrote no file ({result!r})")
+    return tmp_path.stat().st_size
+
+
+async def _download_sequential_resumable(client, file, tmp_path: Path, known_size, progress_cb, dc_id=None):
     """Sequential download that resumes from an existing partial .tmp file."""
     resume_offset = 0
+    received = 0
     if tmp_path.exists():
         raw = tmp_path.stat().st_size
         # Telegram requires offsets aligned to 4 096 bytes
@@ -382,23 +554,29 @@ async def _download_sequential_resumable(client, message, tmp_path: Path, known_
         if resume_offset < raw:
             with open(tmp_path, "r+b") as fh:
                 fh.truncate(resume_offset)
+        received = resume_offset
 
     open_mode = "ab" if resume_offset > 0 else "wb"
     with open(tmp_path, open_mode) as fh:
         async for chunk in client.iter_download(
-            message,
+            file,
             offset=resume_offset,
             chunk_size=_CHUNK_SIZE,
+            request_size=_CHUNK_SIZE,
+            file_size=known_size,
+            dc_id=dc_id,
         ):
             fh.write(chunk)
-            resume_offset += len(chunk)
+            received += len(chunk)
             if progress_cb:
-                progress_cb(resume_offset, known_size or 0)
+                progress_cb(received, known_size or 0)
+    return received
 
 
 async def _download_parallel_chunks(
-    client, message, tmp_path: Path, known_size: int, progress_cb,
+    client, file, tmp_path: Path, known_size: int, progress_cb,
     n_workers: int = _PARALLEL_WORKERS,
+    dc_id=None,
 ):
     """Download a large file using N interleaved chunk-download coroutines.
 
@@ -421,10 +599,13 @@ async def _download_parallel_chunks(
         async def _worker(wid: int):
             current_offset = wid * chunk_size
             async for chunk in client.iter_download(
-                message,
+                file,
                 offset=current_offset,
                 stride=stride,
                 chunk_size=chunk_size,
+                request_size=chunk_size,
+                file_size=known_size,
+                dc_id=dc_id,
             ):
                 fh.seek(current_offset)
                 fh.write(chunk)
@@ -434,6 +615,7 @@ async def _download_parallel_chunks(
                 current_offset += stride
 
         await asyncio.gather(*[_worker(i) for i in range(n_workers)])
+    return sum(received_per_worker)
 
 
 async def _download_media(
@@ -465,15 +647,17 @@ async def _download_media(
     if media_type not in allowed:
         return None, "skipped:type"
 
+    try:
+        source = _resolve_download_source(message)
+    except Exception as exc:
+        reason = f"failed:{type(exc).__name__}:{exc}"[:200]
+        print(f"    [WARN] Failed to resolve media source for msg {message.id}: {exc}")
+        return None, reason
+
     # Check file size limit
     max_mb = cfg.get("max_file_size_mb")
     if max_mb is not None:
-        size = None
-        if isinstance(message.media, MessageMediaDocument) and message.media.document:
-            size = message.media.document.size
-        elif isinstance(message.media, MessageMediaPhoto):
-            # photos don't expose size directly; skip size check
-            pass
+        size = source.known_size
         if size is not None and size > max_mb * 1024 * 1024:
             print(f"    [SKIP] Media too large ({size / 1024 / 1024:.1f} MB > {max_mb} MB)")
             return None, "skipped:size"
@@ -502,6 +686,8 @@ async def _download_media(
         if not ext:
             mime = getattr(message.media.document, "mime_type", "")
             ext = mimetypes.guess_extension(mime) or ""
+    elif source.ext:
+        ext = source.ext
 
     if not original_name:
         # Fall back to message text snippet
@@ -517,13 +703,12 @@ async def _download_media(
     tmp_path  = dest_dir / f"{message.id}.tmp"
 
     # Determine known size for progress bar and cache validation
-    known_size = None
-    if isinstance(message.media, MessageMediaDocument) and message.media.document:
-        known_size = getattr(message.media.document, "size", None)
+    known_size = source.known_size
 
     # Return cached file only if it exists and has the expected size
     if dest_path.exists():
-        if known_size is None or dest_path.stat().st_size == known_size:
+        cached_size = dest_path.stat().st_size
+        if cached_size > 0 and (known_size is None or cached_size == known_size):
             return str(dest_path.relative_to(media_dir)), None
         else:
             print(f"    [WARN] Cached file size mismatch for msg {message.id}, re-downloading …")
@@ -552,10 +737,13 @@ async def _download_media(
                 print(f"    [FOUND] Located in search path: {candidate}")
                 return _store_path(candidate), None
 
+    await _wait_for_disk_space(media_dir, cfg)
+
     progress = _make_progress_callback(known_size, filename)
 
     use_parallel = (
-        known_size is not None
+        source.inline_bytes is None
+        and known_size is not None
         and known_size >= _PARALLEL_THRESHOLD_MB * 1024 * 1024
     )
     if use_parallel:
@@ -564,14 +752,25 @@ async def _download_media(
     attempt = 0
     while True:
         try:
-            if use_parallel:
+            received = None
+            if source.inline_bytes is not None:
+                tmp_path.write_bytes(source.inline_bytes)
+                received = len(source.inline_bytes)
+            elif use_parallel:
                 if tmp_path.exists():
                     tmp_path.unlink()
-                await _download_parallel_chunks(client, message, tmp_path, known_size, progress)
+                received = await _download_parallel_chunks(
+                    client, source.file, tmp_path, known_size, progress,
+                    dc_id=getattr(source, "dc_id", None),
+                )
             else:
-                await _download_sequential_resumable(client, message, tmp_path, known_size, progress)
+                received = await _download_sequential_resumable(
+                    client, source.file, tmp_path, known_size, progress,
+                    dc_id=getattr(source, "dc_id", None),
+                )
             sys.stdout.write("\n")
             sys.stdout.flush()
+            _assert_download_complete(tmp_path, known_size, received)
             tmp_path.rename(dest_path)
             return str(dest_path.relative_to(media_dir)), None
         except KeyboardInterrupt:
@@ -583,6 +782,26 @@ async def _download_media(
             sys.stdout.write("\n")
             print(f"    [FLOOD] Rate limited, waiting {e.seconds}s …")
             await asyncio.sleep(e.seconds + 1)
+        except OSError as e:
+            if e.errno in (errno.ENOSPC, errno.EDQUOT):
+                sys.stdout.write("\n")
+                print("    [DISK] Write failed because free space dropped below the reserve. Pausing …")
+                if tmp_path.exists() and use_parallel:
+                    tmp_path.unlink()
+                await _wait_for_disk_space(media_dir, cfg)
+                continue
+            sys.stdout.write("\n")
+            attempt += 1
+            wait = min(RETRY_BASE_DELAY * (2 ** (attempt - 1)), RETRY_MAX_DELAY)
+            print(f"    [RETRY] Network error on media download (attempt {attempt}): {e}")
+            if use_parallel:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                print(f"    [RETRY] Restarting in {wait}s …")
+            else:
+                resume_from = tmp_path.stat().st_size if tmp_path.exists() else 0
+                print(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
+            await asyncio.sleep(wait)
         except _NETWORK_ERRORS as e:
             sys.stdout.write("\n")
             attempt += 1
@@ -598,6 +817,23 @@ async def _download_media(
             await asyncio.sleep(wait)
         except Exception as exc:
             sys.stdout.write("\n")
+            if _is_cdn_redirect(exc):
+                print(f"    [CDN] File is on a CDN, retrying via download_media …")
+                try:
+                    received = await _download_via_telethon_media(
+                        client, message, tmp_path, progress
+                    )
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    _assert_download_complete(tmp_path, known_size, received)
+                    tmp_path.rename(dest_path)
+                    return str(dest_path.relative_to(media_dir)), None
+                except FloodWaitError as flood:
+                    print(f"    [FLOOD] Rate limited, waiting {flood.seconds}s …")
+                    await asyncio.sleep(flood.seconds + 1)
+                    continue
+                except Exception as cdn_exc:
+                    exc = cdn_exc
             if tmp_path.exists():
                 tmp_path.unlink()
             reason = f"failed:{type(exc).__name__}:{exc}"[:200]
@@ -742,7 +978,6 @@ async def repair_incomplete(client, target, cfg: dict) -> dict:
     db_path = cfg["db_path"]
     media_dir = cfg["media_dir"]
     delay = cfg["request_delay_seconds"]
-    min_gb = cfg["min_free_space_gb"]
     allowed = cfg.get("media_types", [])
     counts = {"media_repaired": 0, "media_failed": 0, "links_repaired": 0, "links_failed": 0}
 
@@ -777,7 +1012,7 @@ async def repair_incomplete(client, target, cfg: dict) -> dict:
                     db.set_message_media(db_path, target.key, msg_id, None, "gone")
                     print(f"  [REPAIR] msg {msg_id}: source deleted, marked gone.")
                     continue
-                await _wait_for_disk_space(media_dir, min_gb)
+                await _wait_for_disk_space(media_dir, cfg)
                 media_type = _get_media_type(fetched)
                 if not media_type or media_type == "webpage" or media_type not in allowed:
                     db.set_message_media(db_path, target.key, msg_id, None, "skipped:type")
@@ -817,7 +1052,7 @@ async def repair_incomplete(client, target, cfg: dict) -> dict:
                 if fetched is None:
                     db.set_resolved_media(db_path, target.key, src, peer_raw, mid, None, "gone")
                     continue
-                await _wait_for_disk_space(media_dir, min_gb)
+                await _wait_for_disk_space(media_dir, cfg)
                 media_type = _get_media_type(fetched)
                 if not media_type or media_type == "webpage" or media_type not in allowed:
                     db.set_resolved_media(db_path, target.key, src, peer_raw, mid, None, "skipped:type")
@@ -900,7 +1135,7 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
     db_path = cfg["db_path"]
     media_dir = cfg["media_dir"]
     delay = cfg["request_delay_seconds"]
-    min_gb = cfg["min_free_space_gb"]
+    min_percent, min_gb = _disk_limits(cfg)
     search_paths = cfg.get("search_paths", [])
     link_tracking = cfg.get("resolve_tme_links", True)
     cursor = db.cursor_key(target.key)
@@ -995,16 +1230,18 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                     # stopping: downloads resume automatically once space
                     # is freed, with no manual rerun needed.
                     if total % 50 == 0:
-                        free = utils.free_space_gb(media_dir)
-                        if free < min_gb:
+                        if not _disk_space_ok(media_dir, cfg):
                             print(
-                                f"\n[DISK] Disk space too low: {free:.2f} GB free "
-                                f"(minimum {min_gb} GB required). Pausing …"
+                                f"\n[DISK] Disk space too low: "
+                                f"{utils.disk_space_summary(media_dir, min_percent, min_gb)}. Pausing …"
                             )
-                            await _wait_for_disk_space(media_dir, min_gb)
+                            await _wait_for_disk_space(media_dir, cfg)
                             print("[DISK] Space freed, resuming …")
                         if total % 500 == 0 and total > 0:
-                            print(f"[INFO] {total} messages processed, {free:.1f} GB free …")
+                            print(
+                                f"[INFO] {total} messages processed, "
+                                f"{utils.free_space_gb(media_dir):.1f} GB free …"
+                            )
 
                     # Skip service messages (user joined, call ended, etc.)
                     # but still advance the resume cursor past them, or every
@@ -1106,6 +1343,10 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                 client = await _reauthorize_client(client, cfg, startup=False)
                 reconnect_attempt = 0
                 print("[INFO] Connected to Telegram.")
+
+            except FloodWaitError as e:
+                print(f"\n[FLOOD] Rate limited, waiting {e.seconds}s …")
+                await asyncio.sleep(e.seconds + 1)
 
             except _NETWORK_ERRORS as e:
                 reconnect_attempt += 1

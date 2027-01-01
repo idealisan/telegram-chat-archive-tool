@@ -11,7 +11,7 @@ import argparse
 from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.tl import functions
 
-from utils import load_config, check_disk_space, free_space_gb, wait_for_disk_space
+from utils import load_config, check_disk_space, disk_space_summary, wait_for_disk_space
 from downloader import (
     _build_client,
     _reauthorize_client,
@@ -171,17 +171,17 @@ def main():
 
     media_dir = cfg["media_dir"]
     min_gb = cfg["min_free_space_gb"]
+    min_percent = cfg["min_free_space_percent"]
 
     print("[CHECK] Verifying disk space …")
-    if not check_disk_space(media_dir, min_gb):
-        free = free_space_gb(media_dir)
+    if not check_disk_space(media_dir, min_percent, min_gb):
         print(
             f"[WARN] Not enough free disk space "
-            f"(need {min_gb} GB, have {free:.2f} GB). "
+            f"({disk_space_summary(media_dir, min_percent, min_gb)}). "
             f"Waiting for cleanup — download starts automatically."
         )
-        wait_for_disk_space(media_dir, min_gb)
-    print(f"[OK]    {free_space_gb(media_dir):.1f} GB free on '{media_dir}'.")
+        wait_for_disk_space(media_dir, min_percent, min_gb)
+    print(f"[OK]    {disk_space_summary(media_dir, min_percent, min_gb)} on '{media_dir}'.")
 
     try:
         target = asyncio.run(_connect_and_select(cfg, args.peer, debug_path))

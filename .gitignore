@@ -21,6 +21,7 @@ debug.txt
 *.tmp
 media/
 downloads/
+TMP/
 
 # OS / editors
 .DS_Store

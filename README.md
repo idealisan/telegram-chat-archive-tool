@@ -16,7 +16,7 @@ database and media directory.
 - One shared database for all dialogs, namespaced by peer (`me`, `user:<id>`, `chat:<id>`, `channel:<id>`); old Saved-Messages-only databases migrate automatically
 - Repair pass on every run: previously failed media downloads and link resolutions are retried automatically — no file is ever silently skipped (`media_status` tracks `failed:*` / `skipped:*` / `gone` per row)
 - Optional full-history scan mode to backfill missed messages without clearing old data
-- Guards free disk space (configurable minimum) before and during download: when space runs low it pauses and rechecks every minute, resuming automatically once space is freed
+- Reserves 10% of the volume by default: when free space drops below that, downloads pause and recheck every minute, then resume automatically once space is freed
 
 ## Setup
 
@@ -94,7 +94,8 @@ Interrupt at any time with **Ctrl+C** — progress is saved automatically after 
 | `SESSION_NAME` | `tg_session` | Telethon session file name |
 | `MEDIA_DIR` | `./media` | Root directory for downloaded files |
 | `DB_PATH` | `./messages.db` | SQLite database path |
-| `MIN_FREE_SPACE_GB` | `10` | Minimum free disk space (GB) required to continue |
+| `MIN_FREE_SPACE_PERCENT` | `10` | Keep this percent of the volume free; pause and poll every minute when below it |
+| `MIN_FREE_SPACE_GB` | `0` | Optional extra free-space floor in GB (`0` = percent reserve only) |
 | `DOWNLOAD_MEDIA` | `true` | Whether to download media files at all |
 | `MEDIA_TYPES` | all types | Comma-separated media types to download |
 | `MAX_FILE_SIZE_MB` | *(empty = no limit)* | Skip media files larger than this |

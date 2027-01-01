@@ -119,7 +119,8 @@ def load_config(path: str = ".env") -> dict:
         "session_name": os.environ.get("SESSION_NAME", "").strip() or "tg_session",
         "media_dir": os.environ.get("MEDIA_DIR", "").strip() or "./media",
         "db_path": os.environ.get("DB_PATH", "").strip() or "./messages.db",
-        "min_free_space_gb": _float("MIN_FREE_SPACE_GB", 10),
+        "min_free_space_gb": _float("MIN_FREE_SPACE_GB", 0),
+        "min_free_space_percent": _float("MIN_FREE_SPACE_PERCENT", 10),
         "download_media": _parse_bool(os.environ.get("DOWNLOAD_MEDIA"), True),
         "media_types": _parse_list(
             os.environ.get("MEDIA_TYPES"),
@@ -138,36 +139,68 @@ def load_config(path: str = ".env") -> dict:
     return cfg
 
 
-def check_disk_space(path: str, min_gb: float) -> bool:
-    """Return True if free space on the volume containing *path* >= min_gb."""
+def disk_usage_bytes(path: str):
+    """Return shutil.disk_usage for the volume containing *path*."""
     target = Path(path)
     target.mkdir(parents=True, exist_ok=True)
-    usage = shutil.disk_usage(target)
-    free_gb = usage.free / (1024 ** 3)
-    return free_gb >= min_gb
+    return shutil.disk_usage(target)
+
+
+def required_free_bytes(total_bytes: int, min_percent: float, min_gb: float = 0) -> int:
+    """Bytes that must stay free: *min_percent* of the volume, or *min_gb*, whichever is larger."""
+    percent = max(float(min_percent or 0), 0.0)
+    reserved = int(total_bytes * (percent / 100.0))
+    floor = int(max(float(min_gb or 0), 0.0) * (1024 ** 3))
+    return max(reserved, floor)
+
+
+def disk_space_ok(path: str, min_percent: float, min_gb: float = 0) -> bool:
+    """True when free space is at least the reserved percent / GB floor."""
+    usage = disk_usage_bytes(path)
+    return usage.free >= required_free_bytes(usage.total, min_percent, min_gb)
+
+
+def disk_space_summary(path: str, min_percent: float, min_gb: float = 0) -> str:
+    usage = disk_usage_bytes(path)
+    need = required_free_bytes(usage.total, min_percent, min_gb)
+    free_pct = (usage.free / usage.total * 100.0) if usage.total else 0.0
+    return (
+        f"{usage.free / (1024 ** 3):.2f} GB free ({free_pct:.1f}%), "
+        f"need {need / (1024 ** 3):.2f} GB reserved "
+        f"({min_percent:.0f}% of volume"
+        + (f", floor {min_gb:g} GB" if min_gb else "")
+        + ")"
+    )
+
+
+def check_disk_space(path: str, min_percent: float, min_gb: float = 0) -> bool:
+    """Return True if the volume still has the reserved free space."""
+    return disk_space_ok(path, min_percent, min_gb)
 
 
 def free_space_gb(path: str) -> float:
-    target = Path(path)
-    target.mkdir(parents=True, exist_ok=True)
-    return shutil.disk_usage(target).free / (1024 ** 3)
+    return disk_usage_bytes(path).free / (1024 ** 3)
 
 
-def wait_for_disk_space(path: str, min_gb: float, poll_seconds: int = 60) -> None:
-    """Block until free space on *path*'s volume is >= min_gb.
+def wait_for_disk_space(
+    path: str,
+    min_percent: float,
+    min_gb: float = 0,
+    poll_seconds: int = 60,
+) -> None:
+    """Block until reserved free space is available.
 
     Polls every *poll_seconds* instead of aborting, so tg-down resumes
     automatically once space is freed — no manual rerun needed.
     Ctrl+C aborts the wait.
     """
     while True:
-        free = free_space_gb(path)
-        if free >= min_gb:
+        if disk_space_ok(path, min_percent, min_gb):
             return
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         print(
-            f"[DISK] {stamp} Low disk space: {free:.2f} GB free, "
-            f"need {min_gb} GB. Rechecking in {poll_seconds}s … "
+            f"[DISK] {stamp} Low disk space: {disk_space_summary(path, min_percent, min_gb)}. "
+            f"Rechecking in {poll_seconds}s … "
             f"(free up space to resume automatically, Ctrl+C to abort)",
             flush=True,
         )
