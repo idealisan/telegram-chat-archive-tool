@@ -115,7 +115,7 @@ Interrupt at any time with **Ctrl+C** — progress is saved automatically after 
 | `MAX_FILE_SIZE_MB` | *(empty = no limit)* | Skip media files larger than this |
 | `RESOLVE_TME_LINKS` | `true` | Fetch & save messages pointed to by Telegram message links in text/captions (one hop) |
 | `REQUEST_DELAY_SECONDS` | `0.5` | Sleep between API calls (avoid flood limits) |
-| `PROXY` | *(empty = none)* | SOCKS5/HTTP proxy URL, e.g. `socks5://127.0.0.1:1080` (`python-socks[asyncio]` must be installed) |
+| `PROXY` | *(empty = none)* | SOCKS5/HTTP proxy URL, e.g. `socks5://127.0.0.1:10808`. If empty, falls back to `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` |
 | `SEARCH_PATHS` | *(empty)* | Comma-separated extra directories to search before re-downloading existing media |
 | `SKIP_MISSING_MEDIA` | `false` | Trust DB media paths even if the file is currently missing from disk |
 | `GROUP_SCAN_WINDOW` | `12` | When resolving a linked album item, scan this many message IDs before/after it for the rest of the group |

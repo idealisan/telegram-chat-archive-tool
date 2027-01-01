@@ -46,6 +46,28 @@ def _parse_list(value: str | None, default: list[str]) -> list[str]:
 DEBUG_DIALOGS_DEFAULT_PATH = "./dialogs_debug.txt"
 
 
+def resolve_proxy_url() -> str | None:
+    """Return the proxy URL for Telegram connections.
+
+    ``PROXY`` wins when set. Otherwise fall back to the common process
+    proxy variables so a shell export such as ``ALL_PROXY=socks5://…``
+    is enough to reach Telegram.
+    """
+    for key in (
+        "PROXY",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    return None
+
+
 def _parse_debug_dialogs_file(value: str | None) -> str | None:
     """Parse DEBUG_DIALOGS_FILE: empty/false = off, true-like = default path,
     anything else = custom dump path."""
@@ -130,7 +152,7 @@ def load_config(path: str = ".env") -> dict:
         "max_file_size_mb": max_size,
         "resolve_tme_links": _parse_bool(os.environ.get("RESOLVE_TME_LINKS"), True),
         "request_delay_seconds": _float("REQUEST_DELAY_SECONDS", 0.5),
-        "proxy": os.environ.get("PROXY", "").strip() or None,
+        "proxy": resolve_proxy_url(),
         "search_paths": _parse_list(os.environ.get("SEARCH_PATHS"), []),
         "skip_missing_media": _parse_bool(os.environ.get("SKIP_MISSING_MEDIA"), False),
         "group_scan_window": _int("GROUP_SCAN_WINDOW", 12),

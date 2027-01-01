@@ -233,6 +233,8 @@ def _require_proxy_support(proxy) -> None:
 def _build_client(cfg: dict) -> TelegramClient:
     proxy = utils.parse_proxy(cfg.get("proxy"))
     _require_proxy_support(proxy)
+    if proxy:
+        print(f"[NET] Using proxy {proxy[0]}://{proxy[1]}:{proxy[2]}")
     return TelegramClient(
         cfg["session_name"],
         cfg["api_id"],
