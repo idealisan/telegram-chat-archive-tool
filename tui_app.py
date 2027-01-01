@@ -47,6 +47,7 @@ from picker import (
 )
 from reporter import log, reporter_scope
 from telethon.errors import AuthKeyDuplicatedError
+from tg_runtime import TelegramRuntime
 from utils import (
     check_disk_space,
     disk_space_summary,
@@ -134,7 +135,10 @@ class BootScreen(Screen):
         yield Footer()
 
     def set_status(self, text: str) -> None:
-        self.query_one("#boot-status", Static).update(text)
+        try:
+            self.query_one("#boot-status", Static).update(text)
+        except Exception:
+            return
 
 
 class DialogPickerScreen(Screen):
@@ -383,24 +387,49 @@ class TuiReporter:
     def __init__(self, app: "TgDownApp"):
         self.app = app
 
+    def _call_ui(self, callback, *args) -> None:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self.app.tui_loop:
+            callback(*args)
+            return
+        self.app.call_from_thread(callback, *args)
+
     def log(self, message: str) -> None:
-        self.app.write_log(message)
+        self._call_ui(self.app.write_log, message)
 
     def status(self, **fields) -> None:
-        self.app.apply_status(fields)
+        self._call_ui(self.app.apply_status, fields)
 
     def progress(self, received: int, total: int | None, speed: float, filename: str) -> None:
-        self.app.apply_progress(received, total, speed, filename)
+        self._call_ui(self.app.apply_progress, received, total, speed, filename)
 
     def progress_end(self) -> None:
-        self.app.clear_progress()
+        self._call_ui(self.app.clear_progress)
+
+    async def _await_ui(self, coro):
+        tui_loop = self.app.tui_loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if tui_loop is None or running is tui_loop:
+            return await coro
+        future = asyncio.run_coroutine_threadsafe(coro, tui_loop)
+        return await asyncio.wrap_future(future, loop=running)
 
     async def confirm(self, message: str, *, default_yes: bool = False) -> bool:
-        result = await self.app.push_screen_wait(ConfirmModal(message, default_yes=default_yes))
+        result = await self._await_ui(
+            self.app.push_screen_wait(ConfirmModal(message, default_yes=default_yes))
+        )
         return bool(result)
 
     async def prompt(self, message: str, *, password: bool = False) -> str:
-        result = await self.app.push_screen_wait(PromptModal(message, password=password))
+        result = await self._await_ui(
+            self.app.push_screen_wait(PromptModal(message, password=password))
+        )
         if result is None:
             raise asyncio.CancelledError
         return result
@@ -440,10 +469,17 @@ class TgDownApp(App):
         self.reporter = TuiReporter(self)
         self._download_worker = None
         self._summary_lines: list[str] = []
+        self.tui_loop: asyncio.AbstractEventLoop | None = None
+        self._runtime = TelegramRuntime()
 
-    def on_mount(self) -> None:
-        self.push_screen(BootScreen())
+    async def on_mount(self) -> None:
+        self.tui_loop = asyncio.get_running_loop()
+        await self.push_screen(BootScreen())
+        self._runtime.start()
         self._pipeline_worker = self.run_worker(self._pipeline(), exclusive=True)
+
+    def on_unmount(self) -> None:
+        self._runtime.stop()
 
     def write_log(self, message: str) -> None:
         text = message.rstrip("\n")
@@ -456,9 +492,6 @@ class TgDownApp(App):
         elif isinstance(screen, BootScreen):
             screen.set_status(text)
         elif isinstance(screen, SummaryScreen):
-            pass
-        else:
-            # Setup screens keep their own status line; still keep the log.
             pass
 
     def apply_status(self, fields: dict) -> None:
@@ -529,10 +562,16 @@ class TgDownApp(App):
         if peer_arg:
             if peer_arg.strip().lower() == "me":
                 return make_target("me")
-            entity = await client.get_entity(peer_arg)
+            entity = await self._runtime.run(
+                lambda: client.get_entity(peer_arg),
+                reporter=self.reporter,
+            )
             return make_target(entity, name=entity_name(entity))
 
-        dialogs, origins = await load_dialogs(client)
+        dialogs, origins = await self._runtime.run(
+            lambda: load_dialogs(client),
+            reporter=self.reporter,
+        )
         if self.debug_path:
             dump_dialogs(self.debug_path, dialogs, origins)
         if not dialogs:
@@ -540,7 +579,10 @@ class TgDownApp(App):
             return None
 
         async def _resolve_direct(query):
-            return await client.get_entity(query)
+            return await self._runtime.run(
+                lambda: client.get_entity(query),
+                reporter=self.reporter,
+            )
 
         chosen = await self.push_screen_wait(DialogPickerScreen(dialogs, _resolve_direct))
         if chosen is None:
@@ -576,11 +618,11 @@ class TgDownApp(App):
                 await self._wait_for_disk()
                 if isinstance(self.screen, BootScreen):
                     self.screen.set_status("正在连接 Telegram …")
-                client = await self._connect()
+                client = await self._runtime.run(self._connect, reporter=self.reporter)
                 try:
                     target = await self._select_target(client)
                 finally:
-                    await client.disconnect()
+                    await self._runtime.run(client.disconnect, reporter=self.reporter)
                 if target is None:
                     log("[INFO] No dialog selected, exiting.")
                     self.exit()
@@ -602,12 +644,15 @@ class TgDownApp(App):
                 await self.push_screen(download)
                 download.set_target(f"{target.label} [{target.key}]{range_text}")
                 download.set_status("正在下载 …")
-                await run_download(
-                    self.cfg,
-                    target,
-                    full_scan=self.args.full_scan,
-                    date_from=date_from,
-                    date_to=date_to,
+                await self._runtime.run(
+                    lambda: run_download(
+                        self.cfg,
+                        target,
+                        full_scan=self.args.full_scan,
+                        date_from=date_from,
+                        date_to=date_to,
+                    ),
+                    reporter=self.reporter,
                 )
                 summary = "\n".join(self._summary_lines[-20:]) or "下载已结束。"
                 await self.push_screen_wait(SummaryScreen(summary))
