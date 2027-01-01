@@ -903,6 +903,14 @@ async def resolve_and_save(
                     )
                     if not resolved_existing:
                         existing_path = None
+                    else:
+                        try:
+                            known_size = _resolve_download_source(linked_member).known_size
+                            actual = resolved_existing.stat().st_size
+                            if actual <= 0 or (known_size is not None and actual != known_size):
+                                existing_path = None
+                        except Exception:
+                            pass
                 if not existing_path:
                     existing_path = _get_existing_media_path(
                         db_path,
