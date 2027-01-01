@@ -11,7 +11,14 @@ import argparse
 from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.tl import functions
 
-from utils import load_config, check_disk_space, disk_space_summary, wait_for_disk_space
+from utils import (
+    load_config,
+    check_disk_space,
+    disk_space_summary,
+    wait_for_disk_space,
+    parse_user_datetime,
+    format_range_bound,
+)
 from downloader import (
     _build_client,
     _reauthorize_client,
@@ -19,7 +26,7 @@ from downloader import (
     peer_key_of,
     run_download,
 )
-from picker import entity_name, format_dialog_line, pick_dialog
+from picker import entity_name, format_dialog_line, pick_dialog, pick_download_range
 from pathlib import Path
 
 
@@ -151,6 +158,19 @@ def main():
         help="Skip the picker: username, phone, numeric ID, or 'me' for Saved Messages.",
     )
     parser.add_argument(
+        "--from",
+        dest="date_from",
+        default=None,
+        help="Inclusive start time in local timezone: YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS].",
+    )
+    parser.add_argument(
+        "--to",
+        dest="date_to",
+        default=None,
+        help="Inclusive end time in local timezone: YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS]. "
+             "Date-only values include the whole day.",
+    )
+    parser.add_argument(
         "--debug-dialogs",
         nargs="?",
         const=True,
@@ -193,8 +213,46 @@ def main():
         return
     print(f"[PICK] Selected: {target.label} [{target.key}]")
 
+    date_from = None
+    date_to = None
     try:
-        asyncio.run(run_download(cfg, target, full_scan=args.full_scan))
+        if args.date_from or args.date_to:
+            date_from = parse_user_datetime(args.date_from, end_of_day=False)
+            date_to = parse_user_datetime(args.date_to, end_of_day=True)
+            if date_from and date_to and date_from > date_to:
+                print("[ERROR] --from is later than --to.")
+                return
+        elif not args.peer:
+            chosen_range = asyncio.run(pick_download_range())
+            if chosen_range is None:
+                print("[INFO] No date range selected, exiting.")
+                return
+            date_from = chosen_range.date_from
+            date_to = chosen_range.date_to
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
+        return
+    except KeyboardInterrupt:
+        print("\n[INFO] Aborted by user.")
+        return
+
+    if date_from or date_to:
+        print(
+            "[RANGE] "
+            f"{format_range_bound(date_from, empty='最早')} → "
+            f"{format_range_bound(date_to, empty='最新')}"
+        )
+
+    try:
+        asyncio.run(
+            run_download(
+                cfg,
+                target,
+                full_scan=args.full_scan,
+                date_from=date_from,
+                date_to=date_to,
+            )
+        )
     except KeyboardInterrupt:
         print("\n[INFO] Aborted by user.")
 

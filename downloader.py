@@ -6,6 +6,7 @@ import mimetypes
 import shutil
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -975,7 +976,16 @@ def _coerce_peer(peer: str):
     return s
 
 
-async def repair_incomplete(client, target, cfg: dict) -> dict:
+def _row_in_download_range(row, date_from, date_to) -> bool:
+    stored = None
+    try:
+        stored = row["date"]
+    except (KeyError, IndexError, TypeError):
+        stored = None
+    return utils.datetime_in_range(utils.parse_stored_datetime(stored), date_from, date_to)
+
+
+async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_to=None) -> dict:
     """Retry previously failed media downloads and link resolutions.
 
     Runs at startup so no file is ever silently skipped: rows marked
@@ -1009,7 +1019,10 @@ async def repair_incomplete(client, target, cfg: dict) -> dict:
 
     # --- 1. Failed dialog media ---
     if cfg.get("download_media"):
-        pending = db.get_pending_media(db_path, target.key)
+        pending = [
+            row for row in db.get_pending_media(db_path, target.key)
+            if _row_in_download_range(row, date_from, date_to)
+        ]
         if pending:
             print(f"[REPAIR] Retrying {len(pending)} incomplete media download(s) …")
         for row in pending:
@@ -1047,7 +1060,10 @@ async def repair_incomplete(client, target, cfg: dict) -> dict:
 
         # --- 2. Failed linked-message media ---
         pending_res = (
-            db.get_pending_resolved_media(db_path, target.key)
+            [
+                row for row in db.get_pending_resolved_media(db_path, target.key)
+                if _row_in_download_range(row, date_from, date_to)
+            ]
             if cfg.get("resolve_tme_links", True)
             else []
         )
@@ -1089,7 +1105,10 @@ async def repair_incomplete(client, target, cfg: dict) -> dict:
 
     # --- 3. Previously unresolved t.me links ---
     if cfg.get("resolve_tme_links", True):
-        pending_links = db.get_unresolved_links(db_path, target.key)
+        pending_links = [
+            row for row in db.get_unresolved_links(db_path, target.key)
+            if _row_in_download_range(row, date_from, date_to)
+        ]
         if pending_links:
             print(f"[REPAIR] Re-resolving {len(pending_links)} unresolved link message(s) …")
         for row in pending_links:
@@ -1133,7 +1152,14 @@ async def repair_incomplete(client, target, cfg: dict) -> dict:
     return counts
 
 
-async def run_download(cfg: dict, target, *, full_scan: bool = False):
+async def run_download(
+    cfg: dict,
+    target,
+    *,
+    full_scan: bool = False,
+    date_from=None,
+    date_to=None,
+):
     """Download one dialog's full history + media into the shared DB.
 
     *target* is a make_target() bundle (ref/key/label/namespace) for the
@@ -1186,20 +1212,36 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
     repair_counts = {"media_repaired": 0, "media_failed": 0, "links_repaired": 0, "links_failed": 0}
     total = 0
     reconnect_attempt = 0
+    date_from = utils.ensure_utc(date_from)
+    date_to = utils.ensure_utc(date_to)
+    range_mode = date_from is not None or date_to is not None
+    # Range downloads are targeted backfills: keep the incremental cursor intact.
+    hold_cursor = full_scan or range_mode
     persisted_resume_id = int(db.get_state(db_path, cursor, 0) or 0)
-    session_resume_id = 0 if full_scan else persisted_resume_id
+    session_resume_id = 0 if hold_cursor else persisted_resume_id
     highest_seen_id = persisted_resume_id
     full_scan_completed = False
+    if range_mode:
+        print(
+            f"[INFO] Date range: "
+            f"{utils.format_range_bound(date_from, empty='earliest')} → "
+            f"{utils.format_range_bound(date_to, empty='latest')} "
+            f"(local time; incremental cursor will stay unchanged)"
+        )
     try:
         # --- Repair pass: retry anything a previous run failed to fetch ---
         # (inside the outer try so Ctrl+C here still prints the summary and disconnects)
         try:
-            repair_counts = await repair_incomplete(client, target, cfg)
+            repair_counts = await repair_incomplete(
+                client, target, cfg, date_from=date_from, date_to=date_to
+            )
         except AuthKeyDuplicatedError:
             print()
             client = await _reauthorize_client(client, cfg, startup=False)
             print("[INFO] Connected to Telegram.")
-            repair_counts = await repair_incomplete(client, target, cfg)
+            repair_counts = await repair_incomplete(
+                client, target, cfg, date_from=date_from, date_to=date_to
+            )
         if repair_counts["media_repaired"] or repair_counts["links_repaired"]:
             print(
                 f"[REPAIR] Recovered {repair_counts['media_repaired']} media file(s), "
@@ -1214,10 +1256,21 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                     await client.connect()
 
                 # Read fresh resume cursor (updated after every message)
-                min_id = session_resume_id if full_scan else int(
+                min_id = session_resume_id if hold_cursor else int(
                     db.get_state(db_path, cursor, 0) or 0
                 )
-                if full_scan:
+                if range_mode:
+                    if min_id:
+                        print(
+                            f"[INFO] Date-range scan of '{target.label}' "
+                            f"resuming in-memory from message ID > {min_id}"
+                        )
+                    else:
+                        print(
+                            f"[INFO] Date-range scan of '{target.label}' "
+                            f"from the oldest message in range."
+                        )
+                elif full_scan:
                     if min_id:
                         print(f"[INFO] Full scan of '{target.label}' resuming in-memory from message ID > {min_id}")
                     else:
@@ -1227,12 +1280,25 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                 else:
                     print(f"[INFO] Starting '{target.label}' from the oldest message.")
 
+                iter_kwargs = {
+                    "reverse": True,
+                    "min_id": min_id,
+                    "limit": None,
+                }
+                if date_from is not None and not min_id:
+                    # reverse=True makes offset_date exclusive and inverted:
+                    # start slightly before the inclusive lower bound.
+                    iter_kwargs["offset_date"] = date_from - timedelta(seconds=1)
+
                 async for message in client.iter_messages(
                     target.ref,
-                    reverse=True,
-                    min_id=min_id,
-                    limit=None,
+                    **iter_kwargs,
                 ):
+                    msg_dt = utils.ensure_utc(getattr(message, "date", None))
+                    if date_from and msg_dt and msg_dt < date_from:
+                        continue
+                    if date_to and msg_dt and msg_dt > date_to:
+                        break
                     # --- Disk space gate every 50 messages ---
                     # Low disk pauses (polling every minute) instead of
                     # stopping: downloads resume automatically once space
@@ -1256,7 +1322,7 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                     # run would re-scan the same trailing range.
                     if isinstance(message, MessageService):
                         highest_seen_id = max(highest_seen_id, message.id)
-                        if full_scan:
+                        if hold_cursor:
                             session_resume_id = message.id
                         else:
                             db.set_state(db_path, cursor, str(message.id))
@@ -1317,7 +1383,7 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                             await asyncio.sleep(delay)
                         data["is_link_resolved"] = links_ok
 
-                    if full_scan:
+                    if hold_cursor:
                         db.save_message(
                             db_path,
                             target.key,
@@ -1338,8 +1404,10 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                     await asyncio.sleep(delay)
 
                 # iter_messages exhausted — all messages downloaded
-                if full_scan:
+                if full_scan and not range_mode:
                     db.set_state(db_path, cursor, str(highest_seen_id))
+                    full_scan_completed = True
+                elif range_mode:
                     full_scan_completed = True
                 break
 
@@ -1378,7 +1446,7 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
                     raise
 
     except KeyboardInterrupt:
-        if full_scan:
+        if hold_cursor:
             print(
                 "\n[INFO] Interrupted. Backfilled messages were kept, "
                 "but the incremental resume cursor was not advanced."
@@ -1386,9 +1454,9 @@ async def run_download(cfg: dict, target, *, full_scan: bool = False):
         else:
             print("\n[INFO] Interrupted. Progress saved (last message ID stored).")
     finally:
-        if full_scan and not full_scan_completed:
+        if hold_cursor and not full_scan_completed:
             print(
-                "\n[INFO] Full scan interrupted before completion. "
+                "\n[INFO] Scan interrupted before completion. "
                 "Existing resume cursor was left unchanged."
             )
         stats = db.get_stats(db_path, target.key)

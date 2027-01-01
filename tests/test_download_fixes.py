@@ -65,6 +65,32 @@ class DownloadCompletenessTests(unittest.TestCase):
         downloader._assert_download_complete(self.path, known_size=10, received=10)
 
 
+class DateRangeTests(unittest.TestCase):
+    def test_date_only_end_covers_whole_local_day(self):
+        start = utils.parse_user_datetime("2024-05-01")
+        end = utils.parse_user_datetime("2024-05-01", end_of_day=True)
+        self.assertIsNotNone(start)
+        self.assertIsNotNone(end)
+        self.assertLess(start, end)
+        self.assertTrue(utils.datetime_in_range(start, start, end))
+        self.assertTrue(utils.datetime_in_range(end, start, end))
+
+    def test_rejects_invalid_datetime(self):
+        with self.assertRaises(ValueError):
+            utils.parse_user_datetime("05-01-2024")
+
+    def test_open_bounds(self):
+        stamp = utils.parse_user_datetime("2024-05-02 12:00")
+        self.assertTrue(utils.datetime_in_range(stamp, None, None))
+        self.assertFalse(
+            utils.datetime_in_range(
+                stamp,
+                utils.parse_user_datetime("2024-05-03"),
+                None,
+            )
+        )
+
+
 class DiskReserveTests(unittest.TestCase):
     def test_percent_reserve_uses_volume_size(self):
         total = 100 * (1024 ** 3)

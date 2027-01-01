@@ -17,6 +17,9 @@ from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
+from prompt_toolkit.shortcuts import PromptSession
+
+from utils import format_range_bound, parse_user_datetime
 
 from telethon.tl.types import Channel, Chat, User
 
@@ -279,3 +282,106 @@ async def pick_dialog(dialogs, resolve=None):
     if state["aborted"] or state["result"] is None:
         return None
     return state["result"]
+
+
+async def _prompt_datetime(session: PromptSession, label: str, *, end_of_day: bool):
+    """Ask for one optional local datetime; empty means unbounded."""
+    while True:
+        raw = await session.prompt_async(label)
+        try:
+            return parse_user_datetime(raw, end_of_day=end_of_day)
+        except ValueError as exc:
+            print(f"[RANGE] {exc}")
+
+
+async def pick_download_range():
+    """After a dialog is chosen, let the user keep full history or a time window.
+
+    Returns a namespace with ``date_from`` / ``date_to`` (UTC, inclusive),
+    or None if the user cancels.
+    """
+    entries = [
+        {"key": "all", "title": "全部历史"},
+        {"key": "range", "title": "指定起止时间"},
+    ]
+    state = {"index": 0, "result": None, "aborted": False}
+
+    def get_list_tokens():
+        tokens = []
+        for i, entry in enumerate(entries):
+            prefix = "▶ " if i == state["index"] else "  "
+            style = "class:selected" if i == state["index"] else ""
+            tokens.append((style, f"{prefix}{entry['title']}\n"))
+        return tokens
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    def _go_up(event):
+        state["index"] = max(0, state["index"] - 1)
+
+    @kb.add("down")
+    def _go_down(event):
+        state["index"] = min(len(entries) - 1, state["index"] + 1)
+
+    @kb.add("enter")
+    def _accept(event):
+        state["result"] = entries[state["index"]]["key"]
+        event.app.exit()
+
+    @kb.add("escape")
+    def _abort(event):
+        state["aborted"] = True
+        event.app.exit()
+
+    print("[RANGE] 选择下载范围：↑/↓ 移动，Enter 确认，Esc 取消。")
+    app = Application(
+        layout=Layout(
+            HSplit([
+                Window(FormattedTextControl(get_list_tokens), height=2),
+                Window(
+                    FormattedTextControl(
+                        lambda: [("class:footer", "↑/↓ select  •  Enter confirm  •  Esc cancel")]
+                    ),
+                    height=1,
+                ),
+            ])
+        ),
+        key_bindings=kb,
+        style=Style.from_dict({"selected": "reverse", "footer": "fg:ansibrightblack"}),
+        full_screen=False,
+    )
+    await app.run_async()
+    if state["aborted"] or state["result"] is None:
+        return None
+    if state["result"] == "all":
+        from types import SimpleNamespace
+        return SimpleNamespace(date_from=None, date_to=None)
+
+    session = PromptSession()
+    print("[RANGE] 时间按本机时区填写。只写日期时，开始=当天 00:00:00，结束=当天 23:59:59。")
+    print("[RANGE] 直接回车表示该端不限制。Ctrl+C / Ctrl+D 取消。")
+    try:
+        date_from = await _prompt_datetime(
+            session,
+            "开始时间 (YYYY-MM-DD[ HH:MM[:SS]])：",
+            end_of_day=False,
+        )
+        date_to = await _prompt_datetime(
+            session,
+            "结束时间 (YYYY-MM-DD[ HH:MM[:SS]])：",
+            end_of_day=True,
+        )
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if date_from and date_to and date_from > date_to:
+        print("[RANGE] 开始时间晚于结束时间，已取消。")
+        return None
+
+    from types import SimpleNamespace
+    print(
+        "[RANGE] 将下载 "
+        f"{format_range_bound(date_from, empty='最早')} → "
+        f"{format_range_bound(date_to, empty='最新')}"
+    )
+    return SimpleNamespace(date_from=date_from, date_to=date_to)

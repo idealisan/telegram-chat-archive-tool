@@ -7,6 +7,7 @@ database and media directory.
 ## Features
 
 - Interactive dialog picker: live keyword search, `↑`/`↓` to move, `Enter` to confirm, `Esc` to cancel (prompt_toolkit)
+- After picking a dialog, choose full history or an inclusive local-time range
 - Saves all messages (text, media metadata) of the selected dialog to SQLite
 - Downloads media files (photos, videos, documents, audio, voice, stickers, animations)
 - Resolves Telegram message links (`t.me`, `telegram.me`, `telegram.dog`) — fetches and saves the *linked* message content; tracking is controlled by `RESOLVE_TME_LINKS` and follows one hop
@@ -39,7 +40,7 @@ API_HASH=your_api_hash_here
 ## Usage
 
 ```bash
-.venv/bin/python main.py [--env .env] [--peer @someone] [--full-scan]
+.venv/bin/python main.py [--env .env] [--peer @someone] [--full-scan] [--from TIME] [--to TIME]
 ```
 
 Without `--peer`, startup shows the dialog picker: type to filter by name,
@@ -57,11 +58,24 @@ Tips:
   (`t.me/+…` invite links can't be opened this way — join first.)
   With `--peer` (username, phone, numeric ID, or `me`) the picker is skipped —
   useful for scripts and cron jobs.
+- After an interactive dialog selection, a second screen asks for the download
+  window: **全部历史** or **指定起止时间**. Times use the machine local timezone.
+  Date-only values cover the whole day (`2024-05-01` → `2024-05-01 00:00:00`
+  through `2024-05-01 23:59:59`). Leave one side empty to keep it unbounded.
+- `--from` / `--to` skip the range screen. A range download does not move the
+  incremental resume cursor, so a later normal run still continues from the
+  previous checkpoint.
 
 To re-scan the selected dialog's entire history and backfill anything missing:
 
 ```bash
 .venv/bin/python main.py --peer @someone --full-scan
+```
+
+Download only one local-time window:
+
+```bash
+.venv/bin/python main.py --peer @someone --from 2024-05-01 --to 2024-05-31
 ```
 
 To diagnose a missing dialog, dump everything loaded at startup (numbered,

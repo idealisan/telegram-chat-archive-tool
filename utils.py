@@ -5,6 +5,7 @@ import re
 import shutil
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -243,6 +244,91 @@ def _parse_tme_link(url: str) -> dict | None:
     if message_id <= 0:
         return None
     return {"url": url, "msg_id": message_id, "peer": peer}
+
+
+_DATE_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d",
+)
+
+
+def local_tz():
+    """Return the local timezone, falling back to UTC."""
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def parse_user_datetime(value: str | None, *, end_of_day: bool = False) -> datetime | None:
+    """Parse a local date/time string into an aware UTC datetime.
+
+    Empty input means unbounded. Date-only values cover the whole local day:
+    start = 00:00:00, end = 23:59:59.999999 when *end_of_day* is True.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    parsed = None
+    for fmt in _DATE_FORMATS:
+        try:
+            parsed = datetime.strptime(raw, fmt)
+            break
+        except ValueError:
+            continue
+    if parsed is None:
+        raise ValueError(
+            f"无法解析时间 '{value}'，请用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM"
+        )
+    date_only = parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0 and " " not in raw and "T" not in raw
+    if end_of_day and date_only:
+        parsed = parsed + timedelta(days=1) - timedelta(microseconds=1)
+    aware = parsed.replace(tzinfo=local_tz())
+    return aware.astimezone(timezone.utc)
+
+
+def ensure_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def parse_stored_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return ensure_utc(parsed)
+
+
+def datetime_in_range(
+    value: datetime | None,
+    date_from: datetime | None,
+    date_to: datetime | None,
+) -> bool:
+    """Inclusive range check. Unknown timestamps stay inside the range."""
+    if value is None:
+        return True
+    current = ensure_utc(value)
+    start = ensure_utc(date_from)
+    end = ensure_utc(date_to)
+    if start and current < start:
+        return False
+    if end and current > end:
+        return False
+    return True
+
+
+def format_range_bound(value: datetime | None, *, empty: str) -> str:
+    if value is None:
+        return empty
+    local = ensure_utc(value).astimezone(local_tz())
+    return local.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def extract_tme_links(text: str) -> list[dict]:

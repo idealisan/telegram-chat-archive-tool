@@ -620,7 +620,7 @@ def get_pending_media(db_path: str, peer: str) -> list:
     """One dialog's rows whose media still needs downloading."""
     with get_conn(db_path) as conn:
         return conn.execute(
-            f"SELECT message_id, media_type FROM messages "
+            f"SELECT message_id, media_type, date FROM messages "
             f"WHERE peer = ? AND {_needs_media_clause()} "
             "ORDER BY message_id",
             (peer,),
@@ -631,7 +631,7 @@ def get_pending_resolved_media(db_path: str, dialog_peer: str) -> list:
     """One dialog's linked-message rows whose media still needs downloading."""
     with get_conn(db_path) as conn:
         return conn.execute(
-            f"SELECT source_message_id, peer, message_id, media_type "
+            f"SELECT source_message_id, peer, message_id, media_type, date "
             f"FROM resolved_messages WHERE dialog_peer = ? AND {_needs_media_clause()} "
             "ORDER BY source_message_id, peer, message_id",
             (dialog_peer,),
@@ -642,7 +642,7 @@ def get_unresolved_links(db_path: str, peer: str) -> list:
     """One dialog's rows flagged unresolved that mention a Telegram message link."""
     with get_conn(db_path) as conn:
         return conn.execute(
-            "SELECT message_id, text FROM messages "
+            "SELECT message_id, text, date FROM messages "
             "WHERE peer = ? AND COALESCE(is_link_resolved, 0) = 0 AND ("
             "lower(text) LIKE '%t.me/%' OR "
             "lower(text) LIKE '%telegram.me/%' OR "
