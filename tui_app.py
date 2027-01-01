@@ -1,9 +1,9 @@
 """Textual TUI for tg-down.
 
 The whole session is one full-screen app: boot checks, optional dialog
-and date-range pickers, then a live download dashboard. CLI flags such as
-``--peer`` / ``--from`` / ``--to`` skip the matching setup screens and
-drop straight into the running dashboard; the UI stays interactive.
+and date-range pickers, then a live download dashboard. ``--peer`` skips
+the dialog list, ``--from`` / ``--to`` skip the range screens, and the UI
+stays interactive. Esc returns to the previous setup step.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
+from datetime_picker import RangeEditorState, render_month, render_time
 from dialogs import dump_dialogs, load_dialogs
 from downloader import (
     _build_client,
@@ -55,6 +56,9 @@ from utils import (
     parse_user_datetime,
 )
 
+BACK = "back"
+QUIT = "quit"
+
 
 class PromptModal(ModalScreen[str | None]):
     """Single-line prompt used for login and similar questions."""
@@ -70,7 +74,7 @@ class PromptModal(ModalScreen[str | None]):
         yield Vertical(
             Label(self.message, id="prompt-label"),
             Input(password=self.password, id="prompt-input"),
-            Label("Enter 确认  •  Esc 取消", id="prompt-hint"),
+            Label("Enter 确认  •  Esc 返回", id="prompt-hint"),
             id="prompt-box",
         )
 
@@ -143,14 +147,15 @@ class BootScreen(Screen):
 
 class DialogPickerScreen(Screen):
     BINDINGS = [
-        Binding("escape", "cancel", "Cancel"),
+        Binding("escape", "cancel", "Back"),
         Binding("enter", "accept", "Confirm"),
     ]
 
-    def __init__(self, dialogs, resolve):
+    def __init__(self, dialogs, resolve, preferred=None):
         super().__init__()
         self.dialogs = dialogs
         self.resolve = resolve
+        self.preferred = preferred
         self.entries = [
             {"dialog": d, "title": dialog_title(d), "search": dialog_search_text(d)}
             for d in dialogs
@@ -186,13 +191,28 @@ class DialogPickerScreen(Screen):
         option_list = self.query_one("#dialog-list", OptionList)
         option_list.clear_options()
         if not items:
-            option_list.add_option(Option("(没有匹配项，继续输入或 Esc 取消)", id="empty", disabled=True))
+            option_list.add_option(Option("(没有匹配项，继续输入或 Esc 返回)", id="empty", disabled=True))
         else:
+            highlighted = 0
             for i, entry in enumerate(items):
                 option_list.add_option(Option(entry["title"], id=str(i)))
-            option_list.highlighted = 0
-        status = self.error or f"{len(self.entries)} 个对话  •  输入筛选  •  ↑/↓ 选择  •  Enter 确认  •  Esc 取消"
+                if self._is_preferred(entry):
+                    highlighted = i
+            option_list.highlighted = highlighted
+        status = self.error or f"{len(self.entries)} 个对话  •  输入筛选  •  ↑/↓ 选择  •  Enter 确认  •  Esc 退出"
         self.query_one("#picker-status", Static).update(status)
+
+    def _is_preferred(self, entry: dict) -> bool:
+        preferred = self.preferred
+        if preferred is None or entry.get("dialog") is None:
+            return False
+        current = getattr(entry["dialog"], "entity", None)
+        other = getattr(preferred, "entity", preferred)
+        if current is None or other is None:
+            return entry["dialog"] is preferred
+        if getattr(current, "is_self", False) and getattr(other, "is_self", False):
+            return True
+        return getattr(current, "id", None) == getattr(other, "id", object())
 
     @on(Input.Changed, "#search")
     def _on_search(self, event: Input.Changed) -> None:
@@ -208,7 +228,12 @@ class DialogPickerScreen(Screen):
         self.action_accept()
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self.run_worker(self._confirm_quit(), exclusive=True)
+
+    async def _confirm_quit(self) -> None:
+        confirmed = await self.app.push_screen_wait(ConfirmModal("退出 tg-down？"))
+        if confirmed:
+            self.dismiss(QUIT)
 
     def action_accept(self) -> None:
         option_list = self.query_one("#dialog-list", OptionList)
@@ -234,7 +259,7 @@ class DialogPickerScreen(Screen):
 
 class RangeChoiceScreen(Screen):
     BINDINGS = [
-        Binding("escape", "cancel", "Cancel"),
+        Binding("escape", "cancel", "Back"),
         Binding("enter", "accept", "Confirm"),
     ]
 
@@ -247,7 +272,7 @@ class RangeChoiceScreen(Screen):
                 Option("指定起止时间", id="range"),
                 id="range-list",
             ),
-            Static("↑/↓ 选择  •  Enter 确认  •  Esc 取消", id="range-hint"),
+            Static("↑/↓ 选择  •  Enter 确认  •  Esc 返回", id="range-hint"),
             id="range-body",
         )
         yield Footer()
@@ -261,7 +286,7 @@ class RangeChoiceScreen(Screen):
         self.dismiss(event.option.id)
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self.dismiss(BACK)
 
     def action_accept(self) -> None:
         option_list = self.query_one("#range-list", OptionList)
@@ -269,47 +294,191 @@ class RangeChoiceScreen(Screen):
         self.dismiss(option.id)
 
 
-class DateRangeScreen(Screen):
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+class SetupRestartScreen(Screen):
+    """Shown when --peer skipped the dialog picker and the user went back."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Back"),
+        Binding("enter", "accept", "Continue"),
+    ]
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Vertical(
-            Static("按本机时区填写。只写日期时，开始=当天 00:00:00，结束=当天 23:59:59。留空表示该端不限制。", id="date-help"),
-            Label("开始时间 (YYYY-MM-DD[ HH:MM[:SS]])"),
-            Input(placeholder="留空 = 最早", id="date-from"),
-            Label("结束时间 (YYYY-MM-DD[ HH:MM[:SS]])"),
-            Input(placeholder="留空 = 最新", id="date-to"),
+            Static("已通过 --peer 指定对话，跳过了对话选择。", id="restart-title"),
+            Static("Enter 继续选择下载范围  •  Esc 确认是否退出", id="restart-hint"),
+            id="restart-body",
+        )
+        yield Footer()
+
+    def action_accept(self) -> None:
+        self.dismiss("continue")
+
+    def action_cancel(self) -> None:
+        self.run_worker(self._confirm_quit(), exclusive=True)
+
+    async def _confirm_quit(self) -> None:
+        confirmed = await self.app.push_screen_wait(ConfirmModal("退出 tg-down？"))
+        if confirmed:
+            self.dismiss(QUIT)
+
+
+class DateRangeScreen(Screen):
+    BINDINGS = [
+        Binding("escape", "cancel", "Back"),
+        Binding("enter", "accept", "Confirm"),
+        Binding("tab", "next_side", "Next", priority=True),
+        Binding("shift+tab", "prev_side", "Prev", priority=True),
+        Binding("u", "toggle_unbounded", "Unbounded"),
+        Binding("[", "prev_month", "Prev month"),
+        Binding("]", "next_month", "Next month"),
+        Binding("comma", "prev_field", "Prev field"),
+        Binding("full_stop", "next_field", "Next field"),
+        Binding("left", "left", "Left"),
+        Binding("right", "right", "Right"),
+        Binding("up", "up", "Up"),
+        Binding("down", "down", "Down"),
+    ]
+
+    can_focus = True
+
+    def __init__(self, state: RangeEditorState | None = None):
+        super().__init__()
+        self.state = state or RangeEditorState()
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Vertical(
+            Static("本机时区。默认开始当天 00:00:00，结束当天 23:59:59。U 切换该端是否不限制。", id="date-help"),
+            Horizontal(
+                Vertical(
+                    Static("", id="start-title"),
+                    Static("", id="start-calendar"),
+                    Static("", id="start-time"),
+                    id="start-panel",
+                ),
+                Vertical(
+                    Static("", id="end-title"),
+                    Static("", id="end-calendar"),
+                    Static("", id="end-time"),
+                    id="end-panel",
+                ),
+                id="date-panels",
+            ),
             Static("", id="date-error"),
-            Static("Enter 在结束时间确认  •  Esc 取消", id="date-hint"),
+            Static(
+                "Tab 切换开始/结束  •  ←/→ 或 [ ] 换月  •  ↑/↓ 选日  •  , . 切换时分秒  •  U 不限制  •  Enter 确认  •  Esc 返回",
+                id="date-hint",
+            ),
             id="date-body",
         )
         yield Footer()
 
     def on_mount(self) -> None:
-        self.query_one("#date-from", Input).focus()
+        self.focus()
+        self._refresh()
 
-    @on(Input.Submitted, "#date-from")
-    def _from_submitted(self) -> None:
-        self.query_one("#date-to", Input).focus()
+    def _refresh(self) -> None:
+        for side, bound in (("start", self.state.start), ("end", self.state.end)):
+            active = "▶ " if self.state.active == side else "  "
+            title = "开始" if side == "start" else "结束"
+            self.query_one(f"#{side}-title", Static).update(f"{active}{title}：{bound.summary()}")
+            self.query_one(f"#{side}-calendar", Static).update(
+                "不限制" if bound.unbounded else render_month(bound)
+            )
+            self.query_one(f"#{side}-time", Static).update(
+                "" if bound.unbounded else render_time(bound)
+            )
 
-    @on(Input.Submitted, "#date-to")
-    def _to_submitted(self) -> None:
-        raw_from = self.query_one("#date-from", Input).value
-        raw_to = self.query_one("#date-to", Input).value
-        try:
-            date_from = parse_user_datetime(raw_from, end_of_day=False)
-            date_to = parse_user_datetime(raw_to, end_of_day=True)
-        except ValueError as exc:
-            self.query_one("#date-error", Static).update(str(exc))
+    def action_next_side(self) -> None:
+        self.state.switch_side()
+        self._refresh()
+
+    def action_prev_side(self) -> None:
+        self.state.switch_side()
+        self._refresh()
+
+    def action_toggle_unbounded(self) -> None:
+        self.state.current().toggle_unbounded()
+        self.query_one("#date-error", Static).update("")
+        self._refresh()
+
+    def action_prev_month(self) -> None:
+        current = self.state.current()
+        if not current.unbounded:
+            current.change_month(-1)
+            self._refresh()
+
+    def action_next_month(self) -> None:
+        current = self.state.current()
+        if not current.unbounded:
+            current.change_month(1)
+            self._refresh()
+
+    def action_prev_field(self) -> None:
+        current = self.state.current()
+        if current.unbounded:
             return
-        if date_from and date_to and date_from > date_to:
-            self.query_one("#date-error", Static).update("开始时间晚于结束时间。")
+        current.cycle_focus(-1)
+        self._refresh()
+
+    def action_next_field(self) -> None:
+        current = self.state.current()
+        if current.unbounded:
             return
-        self.dismiss(SimpleNamespace(date_from=date_from, date_to=date_to))
+        current.cycle_focus(1)
+        self._refresh()
+
+    def action_left(self) -> None:
+        current = self.state.current()
+        if current.unbounded:
+            return
+        if current.focus == "day":
+            current.change_month(-1)
+        else:
+            current.cycle_focus(-1)
+        self._refresh()
+
+    def action_right(self) -> None:
+        current = self.state.current()
+        if current.unbounded:
+            return
+        if current.focus == "day":
+            current.change_month(1)
+        else:
+            current.cycle_focus(1)
+        self._refresh()
+
+    def action_up(self) -> None:
+        current = self.state.current()
+        if current.unbounded:
+            return
+        if current.focus == "day":
+            current.move_day(-1)
+        else:
+            current.nudge(1)
+        self._refresh()
+
+    def action_down(self) -> None:
+        current = self.state.current()
+        if current.unbounded:
+            return
+        if current.focus == "day":
+            current.move_day(1)
+        else:
+            current.nudge(-1)
+        self._refresh()
+
+    def action_accept(self) -> None:
+        error = self.state.validate()
+        if error:
+            self.query_one("#date-error", Static).update(error)
+            return
+        date_from, date_to = self.state.result()
+        self.dismiss(SimpleNamespace(date_from=date_from, date_to=date_to, state=self.state))
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self.dismiss(BACK)
 
 
 class DownloadScreen(Screen):
@@ -427,12 +596,12 @@ class TuiReporter:
         return bool(result)
 
     async def prompt(self, message: str, *, password: bool = False) -> str:
-        result = await self._await_ui(
-            self.app.push_screen_wait(PromptModal(message, password=password))
-        )
-        if result is None:
-            raise asyncio.CancelledError
-        return result
+        while True:
+            result = await self._await_ui(
+                self.app.push_screen_wait(PromptModal(message, password=password))
+            )
+            if result is not None:
+                return result
 
 
 class TgDownApp(App):
@@ -445,7 +614,16 @@ class TgDownApp(App):
     }
     #boot-title, #range-title, #summary-title { text-style: bold; margin-bottom: 1; }
     #dialog-list, #range-list, #dl-log { height: 1fr; }
-    #picker-status, #dl-status, #dl-file, #dl-hint, #range-hint, #date-hint, #summary-hint {
+    #date-panels { height: auto; }
+    #start-panel, #end-panel {
+        width: 1fr;
+        padding: 0 1;
+        border: solid $primary;
+        margin-right: 1;
+    }
+    #restart-body { padding: 1 2; height: 1fr; }
+    #restart-title { text-style: bold; margin-bottom: 1; }
+    #picker-status, #dl-status, #dl-file, #dl-hint, #range-hint, #date-hint, #summary-hint, #restart-hint {
         color: $text-muted;
         margin-top: 1;
     }
@@ -557,17 +735,17 @@ class TgDownApp(App):
         log("[INFO] Connected to Telegram.")
         return client
 
-    async def _select_target(self, client):
+    async def _resolve_cli_target(self, client):
         peer_arg = self.args.peer
-        if peer_arg:
-            if peer_arg.strip().lower() == "me":
-                return make_target("me")
-            entity = await self._runtime.run(
-                lambda: client.get_entity(peer_arg),
-                reporter=self.reporter,
-            )
-            return make_target(entity, name=entity_name(entity))
+        if peer_arg.strip().lower() == "me":
+            return make_target("me")
+        entity = await self._runtime.run(
+            lambda: client.get_entity(peer_arg),
+            reporter=self.reporter,
+        )
+        return make_target(entity, name=entity_name(entity))
 
+    async def _load_picker(self, client):
         dialogs, origins = await self._runtime.run(
             lambda: load_dialogs(client),
             reporter=self.reporter,
@@ -576,7 +754,7 @@ class TgDownApp(App):
             dump_dialogs(self.debug_path, dialogs, origins)
         if not dialogs:
             log("[WARN] No dialogs found on this account.")
-            return None
+            return None, None
 
         async def _resolve_direct(query):
             return await self._runtime.run(
@@ -584,33 +762,74 @@ class TgDownApp(App):
                 reporter=self.reporter,
             )
 
-        chosen = await self.push_screen_wait(DialogPickerScreen(dialogs, _resolve_direct))
-        if chosen is None:
-            return None
-        return make_target(chosen.entity, name=chosen.name)
+        return dialogs, _resolve_direct
 
-    async def _select_range(self):
+    def _cli_range(self):
         args = self.args
-        if args.date_from or args.date_to:
-            date_from = parse_user_datetime(args.date_from, end_of_day=False)
-            date_to = parse_user_datetime(args.date_to, end_of_day=True)
-            if date_from and date_to and date_from > date_to:
-                raise ValueError("--from is later than --to.")
-            return date_from, date_to
-        if args.peer:
-            # CLI target: skip the range screen and download full history
-            # unless --from/--to were given.
-            return None, None
+        date_from = parse_user_datetime(args.date_from, end_of_day=False)
+        date_to = parse_user_datetime(args.date_to, end_of_day=True)
+        if date_from and date_to and date_from > date_to:
+            raise ValueError("--from is later than --to.")
+        return date_from, date_to
 
-        choice = await self.push_screen_wait(RangeChoiceScreen())
-        if choice is None:
-            return "cancel", None
-        if choice == "all":
-            return None, None
-        chosen = await self.push_screen_wait(DateRangeScreen())
-        if chosen is None:
-            return "cancel", None
-        return chosen.date_from, chosen.date_to
+    async def _choose_range(self, range_state: RangeEditorState):
+        """Run range choice + datetime widget. Returns BACK, QUIT, or (from, to)."""
+        while True:
+            choice = await self.push_screen_wait(RangeChoiceScreen())
+            if choice == BACK:
+                return BACK
+            if choice == "all":
+                return None, None
+            chosen = await self.push_screen_wait(DateRangeScreen(range_state))
+            if chosen == BACK:
+                continue
+            return chosen.date_from, chosen.date_to
+
+    async def _setup_wizard(self, client):
+        """Interactive setup that can step backward. Returns (target, from, to) or QUIT/None."""
+        peer_mode = bool(self.args.peer)
+        range_state = RangeEditorState()
+        dialogs = resolve = None
+        target = None
+        last_chosen = None
+
+        if peer_mode:
+            target = await self._resolve_cli_target(client)
+        else:
+            dialogs, resolve = await self._load_picker(client)
+            if dialogs is None:
+                return None
+
+        if self.args.date_from or self.args.date_to:
+            if not peer_mode:
+                chosen = await self.push_screen_wait(DialogPickerScreen(dialogs, resolve))
+                if chosen == QUIT:
+                    return QUIT
+                target = make_target(chosen.entity, name=chosen.name)
+            return target, *self._cli_range()
+
+        while True:
+            if not peer_mode:
+                chosen = await self.push_screen_wait(
+                    DialogPickerScreen(dialogs, resolve, preferred=last_chosen)
+                )
+                if chosen == QUIT:
+                    return QUIT
+                last_chosen = chosen
+                target = make_target(chosen.entity, name=chosen.name)
+
+            selected = await self._choose_range(range_state)
+            if selected != BACK:
+                date_from, date_to = selected
+                return target, date_from, date_to
+
+            if peer_mode:
+                restart = await self.push_screen_wait(SetupRestartScreen())
+                if restart == QUIT:
+                    return QUIT
+                continue
+            # Range Esc returns to the dialog picker; keep the chosen dialog
+            # available if the user confirms the same chat again.
 
     async def _pipeline(self) -> None:
         with reporter_scope(self.reporter):
@@ -620,19 +839,19 @@ class TgDownApp(App):
                     self.screen.set_status("正在连接 Telegram …")
                 client = await self._runtime.run(self._connect, reporter=self.reporter)
                 try:
-                    target = await self._select_target(client)
+                    setup = await self._setup_wizard(client)
                 finally:
                     await self._runtime.run(client.disconnect, reporter=self.reporter)
-                if target is None:
+                if setup is None:
                     log("[INFO] No dialog selected, exiting.")
                     self.exit()
                     return
-
-                date_from, date_to = await self._select_range()
-                if date_from == "cancel":
-                    log("[INFO] No date range selected, exiting.")
+                if setup == QUIT:
+                    log("[INFO] Setup cancelled, exiting.")
                     self.exit()
                     return
+
+                target, date_from, date_to = setup
 
                 range_text = ""
                 if date_from or date_to:

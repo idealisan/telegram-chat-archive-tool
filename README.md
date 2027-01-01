@@ -7,9 +7,9 @@ database and media directory.
 ## Features
 
 - Full-screen Textual TUI: dialog picker, date-range picker, live download dashboard, login/confirm dialogs
-- Interactive dialog picker: live keyword search, `↑`/`↓` to move, `Enter` to confirm, `Esc` to cancel
-- After picking a dialog, choose full history or an inclusive local-time range
-- `--peer` / `--from` / `--to` skip the matching setup screens and enter the running dashboard directly; the TUI stays interactive
+- Interactive dialog picker: live keyword search, `↑`/`↓` to move, `Enter` to confirm, `Esc` asks before quitting
+- After picking a dialog, choose full history or an inclusive local-time range; `Esc` goes back a step
+- `--peer` skips the dialog picker; `--from` / `--to` skip the range screens. The TUI stays interactive
 - Saves all messages (text, media metadata) of the selected dialog to SQLite
 - Downloads media files (photos, videos, documents, audio, voice, stickers, animations)
 - Resolves Telegram message links (`t.me`, `telegram.me`, `telegram.dog`) — fetches and saves the *linked* message content; tracking is controlled by `RESOLVE_TME_LINKS` and follows one hop
@@ -48,7 +48,8 @@ API_HASH=your_api_hash_here
 
 On a terminal, `python main.py` opens the full-screen TUI. Without `--peer`,
 startup shows the dialog picker: type to filter by name,
-username or ID, move with `↑`/`↓`, confirm with `Enter`, cancel with `Esc`.
+username or ID, move with `↑`/`↓`, confirm with `Enter`. `Esc` asks before quitting;
+later screens use `Esc` to return to the previous step.
 During download the dashboard shows progress, status, and logs; `q` or `Ctrl+C`
 stops and keeps saved progress.
 Tips:
@@ -63,12 +64,13 @@ Tips:
   offers a `⟶ 直接打开` row that opens it directly via the API.
   (`t.me/+…` invite links can't be opened this way — join first.)
   With `--peer` (username, phone, numeric ID, or `me`) the picker is skipped
-  and the TUI opens on the download dashboard. A non-TTY run also requires
+  and the TUI continues at the download-range screen. A non-TTY run also requires
   `--peer` and falls back to plain-text logs for scripts and cron jobs.
-- After an interactive dialog selection, a second screen asks for the download
-  window: **全部历史** or **指定起止时间**. Times use the machine local timezone.
-  Date-only values cover the whole day (`2024-05-01` → `2024-05-01 00:00:00`
-  through `2024-05-01 23:59:59`). Leave one side empty to keep it unbounded.
+- After a dialog is chosen, a second screen asks for the download
+  window: **全部历史** or **指定起止时间**. Times use the machine local timezone
+  and are chosen with a keyboard date/time control (calendar + hour/minute/second),
+  not by typing a date string. Defaults cover the whole local day
+  (`00:00:00` through `23:59:59`). Press `U` to leave one side unbounded.
 - `--from` / `--to` skip the range screen. A range download does not move the
   incremental resume cursor, so a later normal run still continues from the
   previous checkpoint.
