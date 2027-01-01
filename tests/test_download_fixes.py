@@ -91,6 +91,14 @@ class DateRangeTests(unittest.TestCase):
         )
 
 
+class StatusShadowRegressionTests(unittest.TestCase):
+    def test_run_download_does_not_rebind_reporter_status(self):
+        # The media helper returns (path, status). Binding that result to the
+        # name ``status`` made Python treat reporter.status as a local variable.
+        self.assertIn("status", downloader.run_download.__code__.co_names)
+        self.assertNotIn("status", downloader.run_download.__code__.co_varnames)
+
+
 class DiskReserveTests(unittest.TestCase):
     def test_percent_reserve_uses_volume_size(self):
         total = 100 * (1024 ** 3)

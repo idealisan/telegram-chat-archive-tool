@@ -7,6 +7,7 @@ database and media directory.
 ## Features
 
 - Full-screen Textual TUI: dialog picker, date-range picker, live download dashboard, login/confirm dialogs
+- Keyboard-first navigation: arrows, `Tab`, page keys, `Home`/`End`, plus vim `h`/`j`/`k`/`l`; scrollable download logs and summaries
 - Interactive dialog picker: live keyword search, `↑`/`↓` to move, `Enter` to confirm, `Esc` asks before quitting
 - After picking a dialog, choose full history or an inclusive local-time range; `Esc` goes back a step
 - `--peer` skips the dialog picker; `--from` / `--to` skip the range screens. The TUI stays interactive
@@ -49,9 +50,10 @@ API_HASH=your_api_hash_here
 On a terminal, `python main.py` opens the full-screen TUI. Without `--peer`,
 startup shows the dialog picker: type to filter by name,
 username or ID, move with `↑`/`↓`, confirm with `Enter`. `Esc` asks before quitting;
-later screens use `Esc` to return to the previous step.
-During download the dashboard shows progress, status, and logs; `q` or `Ctrl+C`
-stops and keeps saved progress.
+later screens use `Esc` to return to the previous step. Keyboard navigation also
+supports `Tab`, `PageUp`/`PageDown`, `Home`/`End`, and vim `h`/`j`/`k`/`l`.
+During download the dashboard shows progress, status, and scrollable logs; `q` or
+`Ctrl+C` stops and keeps saved progress.
 Tips:
 
 - The `@` is optional (`alice` and `@alice` both match); pasting a
@@ -69,8 +71,9 @@ Tips:
 - After a dialog is chosen, a second screen asks for the download
   window: **全部历史** or **指定起止时间**. Times use the machine local timezone
   and are chosen with a keyboard date/time control (calendar + hour/minute/second),
-  not by typing a date string. Defaults cover the whole local day
-  (`00:00:00` through `23:59:59`). Press `U` to leave one side unbounded.
+  not by typing a date string. Arrow keys move by day/week, `PageUp`/`PageDown`
+  change month, and `h`/`j`/`k`/`l` are supported. Defaults cover the whole local
+  day (`00:00:00` through `23:59:59`). Press `U` to leave one side unbounded.
 - `--from` / `--to` skip the range screen. A range download does not move the
   incremental resume cursor, so a later normal run still continues from the
   previous checkpoint.

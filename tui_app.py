@@ -11,10 +11,10 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-from textual import on, work
+from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
@@ -29,7 +29,7 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
-from datetime_picker import RangeEditorState, render_month, render_time
+from datetime_picker import RangeEditorState, days_in_month, render_month, render_time
 from dialogs import dump_dialogs, load_dialogs
 from downloader import (
     _build_client,
@@ -58,6 +58,63 @@ from utils import (
 
 BACK = "back"
 QUIT = "quit"
+
+
+class VimOptionList(OptionList):
+    """OptionList with the same vi aliases used by the rest of the TUI."""
+
+    BINDINGS = [
+        Binding("j", "cursor_down", show=False),
+        Binding("k", "cursor_up", show=False),
+        Binding("h", "cursor_up", show=False),
+        Binding("l", "cursor_down", show=False),
+        Binding("g", "first", show=False),
+        Binding("G", "last", show=False),
+    ]
+
+
+class DialogOptionList(VimOptionList):
+    BINDINGS = [Binding("slash", "focus_search", "Search", show=False)]
+
+    def action_focus_search(self) -> None:
+        self.screen.action_focus_search()
+
+
+class SearchInput(Input):
+    """Search box that keeps Up/Down/Page keys moving the result list."""
+
+    BINDINGS = [
+        Binding("up", "picker_up", show=False),
+        Binding("down", "picker_down", show=False),
+        Binding("pageup", "picker_page_up", show=False),
+        Binding("pagedown", "picker_page_down", show=False),
+        Binding("home", "picker_home", show=False),
+        Binding("end", "picker_end", show=False),
+    ]
+
+    def action_picker_home(self) -> None:
+        if self.value:
+            self.action_home()
+        else:
+            self.screen.action_list_first()
+
+    def action_picker_end(self) -> None:
+        if self.value:
+            self.action_end()
+        else:
+            self.screen.action_list_last()
+
+    def action_picker_up(self) -> None:
+        self.screen.action_list_up()
+
+    def action_picker_down(self) -> None:
+        self.screen.action_list_down()
+
+    def action_picker_page_up(self) -> None:
+        self.screen.action_list_page_up()
+
+    def action_picker_page_down(self) -> None:
+        self.screen.action_list_page_down()
 
 
 class PromptModal(ModalScreen[str | None]):
@@ -94,6 +151,12 @@ class ConfirmModal(ModalScreen[bool]):
         Binding("y", "yes", "Yes"),
         Binding("n", "no", "No"),
         Binding("escape", "no", "No"),
+        Binding("tab", "focus_next", "Switch"),
+        Binding("shift+tab", "focus_previous", "Switch"),
+        Binding("right", "focus_next", "Next"),
+        Binding("left", "focus_previous", "Previous"),
+        Binding("l", "focus_next", "Next", show=False),
+        Binding("h", "focus_previous", "Previous", show=False),
     ]
 
     def __init__(self, message: str, *, default_yes: bool = False):
@@ -109,9 +172,12 @@ class ConfirmModal(ModalScreen[bool]):
                 Button("否 (N)", id="no", variant="error"),
                 id="confirm-buttons",
             ),
-            Label("Y 是  •  N / Esc 否", id="confirm-hint"),
+            Label("←/→ 切换  •  Enter 确认  •  Y 是  •  N / Esc 否", id="confirm-hint"),
             id="confirm-box",
         )
+
+    def on_mount(self) -> None:
+        self.query_one("#no" if not self.default_yes else "#yes", Button).focus()
 
     @on(Button.Pressed, "#yes")
     def _yes(self) -> None:
@@ -120,6 +186,21 @@ class ConfirmModal(ModalScreen[bool]):
     @on(Button.Pressed, "#no")
     def _no(self) -> None:
         self.dismiss(False)
+
+    def action_focus_next(self) -> None:
+        self._focus_choice("next")
+
+    def action_focus_previous(self) -> None:
+        self._focus_choice("previous")
+
+    def _focus_choice(self, direction: str) -> None:
+        focused = self.focused
+        current = getattr(focused, "id", None)
+        if direction == "next":
+            target = "no" if current == "yes" else "yes"
+        else:
+            target = "yes" if current == "no" else "no"
+        self.query_one(f"#{target}", Button).focus()
 
     def action_yes(self) -> None:
         self.dismiss(True)
@@ -149,6 +230,14 @@ class DialogPickerScreen(Screen):
     BINDINGS = [
         Binding("escape", "cancel", "Back"),
         Binding("enter", "accept", "Confirm"),
+        Binding("tab", "focus_list", "List", priority=True),
+        Binding("shift+tab", "focus_search", "Search", priority=True),
+        Binding("up", "list_up", "Up"),
+        Binding("down", "list_down", "Down"),
+        Binding("pageup", "list_page_up", "Page up"),
+        Binding("pagedown", "list_page_down", "Page down"),
+        Binding("home", "list_first", "First"),
+        Binding("end", "list_last", "Last"),
     ]
 
     def __init__(self, dialogs, resolve, preferred=None):
@@ -166,8 +255,8 @@ class DialogPickerScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Header()
         yield Vertical(
-            Input(placeholder="搜索对话：名称 / 用户名 / ID / t.me 链接", id="search"),
-            OptionList(id="dialog-list"),
+            SearchInput(placeholder="搜索对话：名称 / 用户名 / ID / t.me 链接", id="search"),
+            DialogOptionList(id="dialog-list"),
             Static("", id="picker-status"),
             id="picker-body",
         )
@@ -199,8 +288,55 @@ class DialogPickerScreen(Screen):
                 if self._is_preferred(entry):
                     highlighted = i
             option_list.highlighted = highlighted
-        status = self.error or f"{len(self.entries)} 个对话  •  输入筛选  •  ↑/↓ 选择  •  Enter 确认  •  Esc 退出"
+        status = self.error or (
+            f"{len(self.entries)} 个对话  •  ↑/↓ / j k 选择  •  PgUp/PgDn 翻页  •  "
+            "Tab 切焦点  •  / 搜索  •  Enter 确认  •  Esc 退出"
+        )
         self.query_one("#picker-status", Static).update(status)
+
+    def focus_search(self) -> None:
+        self.query_one("#search", Input).focus()
+
+    def focus_list(self) -> None:
+        option_list = self.query_one("#dialog-list", DialogOptionList)
+        if option_list.option_count:
+            option_list.focus()
+
+    def action_focus_search(self) -> None:
+        self.focus_search()
+
+    def action_focus_list(self) -> None:
+        self.focus_list()
+
+    def _move_list(self, action: str) -> None:
+        option_list = self.query_one("#dialog-list", DialogOptionList)
+        action_map = {
+            "up": option_list.action_cursor_up,
+            "down": option_list.action_cursor_down,
+            "pageup": option_list.action_page_up,
+            "pagedown": option_list.action_page_down,
+            "first": option_list.action_first,
+            "last": option_list.action_last,
+        }
+        action_map[action]()
+
+    def action_list_up(self) -> None:
+        self._move_list("up")
+
+    def action_list_down(self) -> None:
+        self._move_list("down")
+
+    def action_list_page_up(self) -> None:
+        self._move_list("pageup")
+
+    def action_list_page_down(self) -> None:
+        self._move_list("pagedown")
+
+    def action_list_first(self) -> None:
+        self._move_list("first")
+
+    def action_list_last(self) -> None:
+        self._move_list("last")
 
     def _is_preferred(self, entry: dict) -> bool:
         preferred = self.preferred
@@ -236,7 +372,7 @@ class DialogPickerScreen(Screen):
             self.dismiss(QUIT)
 
     def action_accept(self) -> None:
-        option_list = self.query_one("#dialog-list", OptionList)
+        option_list = self.query_one("#dialog-list", DialogOptionList)
         index = option_list.highlighted
         if index is None or not self.visible_entries or index >= len(self.visible_entries):
             return
@@ -261,18 +397,22 @@ class RangeChoiceScreen(Screen):
     BINDINGS = [
         Binding("escape", "cancel", "Back"),
         Binding("enter", "accept", "Confirm"),
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+        Binding("1", "choose_all", "All", show=False),
+        Binding("2", "choose_range", "Range", show=False),
     ]
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Vertical(
             Static("选择下载范围", id="range-title"),
-            OptionList(
+            VimOptionList(
                 Option("全部历史", id="all"),
                 Option("指定起止时间", id="range"),
                 id="range-list",
             ),
-            Static("↑/↓ 选择  •  Enter 确认  •  Esc 返回", id="range-hint"),
+            Static("↑/↓ 或 j/k 选择  •  1 全部历史  •  2 指定时间  •  Enter 确认  •  Esc 返回", id="range-hint"),
             id="range-body",
         )
         yield Footer()
@@ -288,6 +428,18 @@ class RangeChoiceScreen(Screen):
     def action_cancel(self) -> None:
         self.dismiss(BACK)
 
+    def action_cursor_down(self) -> None:
+        self.query_one("#range-list", VimOptionList).action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        self.query_one("#range-list", VimOptionList).action_cursor_up()
+
+    def action_choose_all(self) -> None:
+        self.dismiss("all")
+
+    def action_choose_range(self) -> None:
+        self.dismiss("range")
+
     def action_accept(self) -> None:
         option_list = self.query_one("#range-list", OptionList)
         option = option_list.get_option_at_index(option_list.highlighted or 0)
@@ -300,13 +452,14 @@ class SetupRestartScreen(Screen):
     BINDINGS = [
         Binding("escape", "cancel", "Back"),
         Binding("enter", "accept", "Continue"),
+        Binding("r", "accept", "Retry", show=False),
     ]
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Vertical(
             Static("已通过 --peer 指定对话，跳过了对话选择。", id="restart-title"),
-            Static("Enter 继续选择下载范围  •  Esc 确认是否退出", id="restart-hint"),
+            Static("Enter / R 继续选择下载范围  •  Esc 确认是否退出", id="restart-hint"),
             id="restart-body",
         )
         yield Footer()
@@ -334,10 +487,19 @@ class DateRangeScreen(Screen):
         Binding("]", "next_month", "Next month"),
         Binding("comma", "prev_field", "Prev field"),
         Binding("full_stop", "next_field", "Next field"),
+        Binding("t", "enter_time", "Time", show=False),
         Binding("left", "left", "Left"),
         Binding("right", "right", "Right"),
         Binding("up", "up", "Up"),
         Binding("down", "down", "Down"),
+        Binding("h", "left", "Left", show=False),
+        Binding("l", "right", "Right", show=False),
+        Binding("k", "up", "Up", show=False),
+        Binding("j", "down", "Down", show=False),
+        Binding("pageup", "prev_month", "Prev month"),
+        Binding("pagedown", "next_month", "Next month"),
+        Binding("home", "month_start", "Month start", show=False),
+        Binding("end", "month_end", "Month end", show=False),
     ]
 
     can_focus = True
@@ -367,7 +529,8 @@ class DateRangeScreen(Screen):
             ),
             Static("", id="date-error"),
             Static(
-                "Tab 切换开始/结束  •  ←/→ 或 [ ] 换月  •  ↑/↓ 选日  •  , . 切换时分秒  •  U 不限制  •  Enter 确认  •  Esc 返回",
+                "Tab 开始/结束  •  ←/→ 选日  •  ↑/↓ 上下周  •  PgUp/PgDn 或 [ ] 换月  •  "
+                "Home/End 月首/月末  •  t / , . 时间  •  U 不限制  •  Enter 确认  •  Esc 返回",
                 id="date-hint",
             ),
             id="date-body",
@@ -429,12 +592,31 @@ class DateRangeScreen(Screen):
         current.cycle_focus(1)
         self._refresh()
 
+    def action_enter_time(self) -> None:
+        current = self.state.current()
+        if current.unbounded:
+            return
+        current.focus = "hour" if current.focus == "day" else "day"
+        self._refresh()
+
+    def action_month_start(self) -> None:
+        current = self.state.current()
+        if not current.unbounded:
+            current.day = 1
+            self._refresh()
+
+    def action_month_end(self) -> None:
+        current = self.state.current()
+        if not current.unbounded:
+            current.day = days_in_month(current.year, current.month)
+            self._refresh()
+
     def action_left(self) -> None:
         current = self.state.current()
         if current.unbounded:
             return
         if current.focus == "day":
-            current.change_month(-1)
+            current.move_day(-1)
         else:
             current.cycle_focus(-1)
         self._refresh()
@@ -444,7 +626,7 @@ class DateRangeScreen(Screen):
         if current.unbounded:
             return
         if current.focus == "day":
-            current.change_month(1)
+            current.move_day(1)
         else:
             current.cycle_focus(1)
         self._refresh()
@@ -454,7 +636,7 @@ class DateRangeScreen(Screen):
         if current.unbounded:
             return
         if current.focus == "day":
-            current.move_day(-1)
+            current.move_day(-7)
         else:
             current.nudge(1)
         self._refresh()
@@ -464,7 +646,7 @@ class DateRangeScreen(Screen):
         if current.unbounded:
             return
         if current.focus == "day":
-            current.move_day(1)
+            current.move_day(7)
         else:
             current.nudge(-1)
         self._refresh()
@@ -485,6 +667,14 @@ class DownloadScreen(Screen):
     BINDINGS = [
         Binding("q", "request_quit", "Quit"),
         Binding("ctrl+c", "request_quit", "Quit"),
+        Binding("up", "log_up", "Up", show=False),
+        Binding("down", "log_down", "Down", show=False),
+        Binding("k", "log_up", "Up", show=False),
+        Binding("j", "log_down", "Down", show=False),
+        Binding("pageup", "log_page_up", "Page up", show=False),
+        Binding("pagedown", "log_page_down", "Page down", show=False),
+        Binding("home", "log_home", "Top", show=False),
+        Binding("end", "log_end", "Bottom", show=False),
     ]
 
     def compose(self) -> ComposeResult:
@@ -495,10 +685,34 @@ class DownloadScreen(Screen):
             ProgressBar(total=100, show_eta=False, id="dl-progress"),
             Static("", id="dl-file"),
             RichLog(id="dl-log", highlight=False, markup=False, wrap=True),
-            Static("q / Ctrl+C 停止（进度会保存）", id="dl-hint"),
+            Static("↑/↓ / j k 滚动日志  •  PgUp/PgDn 翻页  •  q / Ctrl+C 停止（进度会保存）", id="dl-hint"),
             id="dl-body",
         )
         yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#dl-log", RichLog).focus()
+
+    def _scroll_log(self, action: str) -> None:
+        getattr(self.query_one("#dl-log", RichLog), action)()
+
+    def action_log_up(self) -> None:
+        self._scroll_log("scroll_up")
+
+    def action_log_down(self) -> None:
+        self._scroll_log("scroll_down")
+
+    def action_log_page_up(self) -> None:
+        self._scroll_log("scroll_page_up")
+
+    def action_log_page_down(self) -> None:
+        self._scroll_log("scroll_page_down")
+
+    def action_log_home(self) -> None:
+        self._scroll_log("scroll_home")
+
+    def action_log_end(self) -> None:
+        self._scroll_log("scroll_end")
 
     def set_target(self, text: str) -> None:
         self.query_one("#dl-target", Static).update(text)
@@ -532,6 +746,14 @@ class SummaryScreen(Screen):
         Binding("enter", "close", "Close"),
         Binding("q", "close", "Close"),
         Binding("escape", "close", "Close"),
+        Binding("up", "scroll_up", "Up", show=False),
+        Binding("down", "scroll_down", "Down", show=False),
+        Binding("k", "scroll_up", "Up", show=False),
+        Binding("j", "scroll_down", "Down", show=False),
+        Binding("pageup", "scroll_page_up", "Page up", show=False),
+        Binding("pagedown", "scroll_page_down", "Page down", show=False),
+        Binding("home", "scroll_home", "Top", show=False),
+        Binding("end", "scroll_end", "Bottom", show=False),
     ]
 
     def __init__(self, text: str):
@@ -542,11 +764,32 @@ class SummaryScreen(Screen):
         yield Header()
         yield Vertical(
             Static("本次运行结束", id="summary-title"),
-            Static(self.text, id="summary-body"),
-            Static("Enter / q 退出", id="summary-hint"),
+            VerticalScroll(Static(self.text, id="summary-body"), id="summary-scroll"),
+            Static("↑/↓ / j k 滚动  •  PgUp/PgDn 翻页  •  Enter / q / Esc 退出", id="summary-hint"),
             id="summary-wrap",
         )
         yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#summary-scroll", VerticalScroll).focus()
+
+    def action_scroll_up(self) -> None:
+        self.query_one("#summary-scroll", VerticalScroll).scroll_up()
+
+    def action_scroll_down(self) -> None:
+        self.query_one("#summary-scroll", VerticalScroll).scroll_down()
+
+    def action_scroll_page_up(self) -> None:
+        self.query_one("#summary-scroll", VerticalScroll).scroll_page_up()
+
+    def action_scroll_page_down(self) -> None:
+        self.query_one("#summary-scroll", VerticalScroll).scroll_page_down()
+
+    def action_scroll_home(self) -> None:
+        self.query_one("#summary-scroll", VerticalScroll).scroll_home()
+
+    def action_scroll_end(self) -> None:
+        self.query_one("#summary-scroll", VerticalScroll).scroll_end()
 
     def action_close(self) -> None:
         self.app.exit()
@@ -614,6 +857,7 @@ class TgDownApp(App):
     }
     #boot-title, #range-title, #summary-title { text-style: bold; margin-bottom: 1; }
     #dialog-list, #range-list, #dl-log { height: 1fr; }
+    #summary-scroll { height: 1fr; }
     #date-panels { height: auto; }
     #start-panel, #end-panel {
         width: 1fr;

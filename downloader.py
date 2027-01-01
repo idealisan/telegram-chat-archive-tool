@@ -1014,13 +1014,13 @@ async def resolve_and_save(
                     data["media_path"] = existing_path
                     data["media_status"] = None
                 else:
-                    path, status = await _download_media(
+                    path, media_status = await _download_media(
                         client, linked_member, media_dir, cfg,
                         subfolder=subfolder, namespace=target.namespace,
                     )
                     data["media_path"] = path
-                    data["media_status"] = status
-                    if media_type and not data["media_path"] and (status or "").startswith("failed"):
+                    data["media_status"] = media_status
+                    if media_type and not data["media_path"] and (media_status or "").startswith("failed"):
                         all_ok = False
             else:
                 data["media_path"] = None
@@ -1126,12 +1126,12 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
                 if not media_type or media_type == "webpage" or media_type not in allowed:
                     db.set_message_media(db_path, target.key, msg_id, None, "skipped:type")
                     continue
-                path, status = await _redownload(fetched, subfolder=None, allow_same_id=True)
-                db.set_message_media(db_path, target.key, msg_id, path, status)
+                path, media_status = await _redownload(fetched, subfolder=None, allow_same_id=True)
+                db.set_message_media(db_path, target.key, msg_id, path, media_status)
                 if path:
                     counts["media_repaired"] += 1
                     log(f"  [REPAIR] msg {msg_id}: recovered → {path}")
-                elif (status or "").startswith("failed"):
+                elif (media_status or "").startswith("failed"):
                     counts["media_failed"] += 1
             except FloodWaitError as e:
                 log(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
@@ -1170,13 +1170,13 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
                     db.set_resolved_media(db_path, target.key, src, peer_raw, mid, None, "skipped:type")
                     continue
                 peer_label = utils.safe_filename(str(peer_raw), max_len=48) or "unknown"
-                path, status = await _redownload(
+                path, media_status = await _redownload(
                     fetched, subfolder=f"resolved/{peer_label}", allow_same_id=False
                 )
-                db.set_resolved_media(db_path, target.key, src, peer_raw, mid, path, status)
+                db.set_resolved_media(db_path, target.key, src, peer_raw, mid, path, media_status)
                 if path:
                     counts["media_repaired"] += 1
-                elif (status or "").startswith("failed"):
+                elif (media_status or "").startswith("failed"):
                     counts["media_failed"] += 1
             except FloodWaitError as e:
                 log(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
@@ -1451,12 +1451,12 @@ async def run_download(
                             data["media_path"] = existing_path
                             data["media_status"] = None
                         else:
-                            path, status = await _download_media(
+                            path, media_status = await _download_media(
                                 client, message, media_dir, cfg,
                                 namespace=target.namespace,
                             )
                             data["media_path"] = path
-                            data["media_status"] = status
+                            data["media_status"] = media_status
                     else:
                         data["media_path"] = None
                         if media_type and media_type != "webpage" and not cfg.get("download_media"):
