@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover - private Telethon symbol
     _CdnRedirect = None
 
 import db
+import resume
 import utils
 from reporter import confirm, log, message_progress_line, progress, progress_end, prompt, status
 
@@ -100,6 +101,17 @@ _PROGRESS_UPDATE_INTERVAL = 0.75  # seconds between terminal refreshes
 # Disk-space polling: when the disk fills up, wait this long between
 # rechecks instead of aborting — resumes automatically once space is freed.
 _DISK_POLL_SECONDS = 60
+
+
+def _resume_bytes_on_disk(tmp_path: Path, known_size: int | None, use_parallel: bool) -> int:
+    state = resume.load_state(tmp_path)
+    if use_parallel and known_size and resume.parallel_state_matches(
+        state, known_size, _CHUNK_SIZE, _PARALLEL_WORKERS
+    ):
+        return resume.completed_bytes(state.get("done") or [], known_size, _CHUNK_SIZE)
+    if tmp_path.exists():
+        return tmp_path.stat().st_size
+    return 0
 
 
 def _fmt_size(n: int) -> str:
@@ -181,16 +193,12 @@ async def _wait_for_disk_space(
 
 
 def _cleanup_tmp_files(media_dir: str):
-    """Remove any leftover .tmp files from interrupted previous runs."""
-    count = 0
-    for tmp in Path(media_dir).rglob("*.tmp"):
-        try:
-            tmp.unlink()
-            count += 1
-        except OSError:
-            pass
-    if count:
-        log(f"[STARTUP] Removed {count} incomplete .tmp file(s) from a previous run.")
+    """Keep resumable partial downloads; drop unsafe leftovers from older runs."""
+    kept, removed = resume.cleanup_resume_files(media_dir)
+    if kept:
+        log(f"[STARTUP] Kept {kept} partial download(s) for chunk-level resume.")
+    if removed:
+        log(f"[STARTUP] Removed {removed} incomplete or unsafe temp file(s) from a previous run.")
 
 
 def _require_proxy_support(proxy) -> None:
@@ -543,8 +551,7 @@ def _assert_download_complete(tmp_path: Path, known_size: int | None, received: 
 
 async def _download_via_telethon_media(client, message, tmp_path: Path, progress_cb) -> int:
     """Official download path: largest photo size, CDN decrypt, file-ref refresh."""
-    if tmp_path.exists():
-        tmp_path.unlink()
+    resume.clear_resume_files(tmp_path)
     result = await client.download_media(
         message,
         file=str(tmp_path),
@@ -557,16 +564,36 @@ async def _download_via_telethon_media(client, message, tmp_path: Path, progress
 
 async def _download_sequential_resumable(client, file, tmp_path: Path, known_size, progress_cb, dc_id=None):
     """Sequential download that resumes from an existing partial .tmp file."""
+    state = resume.load_state(tmp_path)
+    if tmp_path.exists() and not resume.sequential_state_matches(state, known_size):
+        resume.clear_resume_files(tmp_path)
+
     resume_offset = 0
     received = 0
     if tmp_path.exists():
         raw = tmp_path.stat().st_size
         # Telegram requires offsets aligned to 4 096 bytes
         resume_offset = (raw // 4096) * 4096
-        if resume_offset < raw:
+        if known_size is not None and resume_offset > known_size:
+            resume.clear_resume_files(tmp_path)
+            resume_offset = 0
+        elif resume_offset < raw:
             with open(tmp_path, "r+b") as fh:
                 fh.truncate(resume_offset)
+                resume.fsync_file(fh)
         received = resume_offset
+        if resume_offset:
+            log(f"    [RESUME] {tmp_path.name}: sequential from {_fmt_size(resume_offset)}")
+
+    resume.save_state(
+        tmp_path,
+        {"mode": "sequential", "size": known_size, "chunk_size": 4096},
+    )
+
+    if known_size is not None and received >= known_size and tmp_path.exists():
+        if progress_cb:
+            progress_cb(received, known_size)
+        return received
 
     open_mode = "ab" if resume_offset > 0 else "wb"
     with open(tmp_path, open_mode) as fh:
@@ -579,10 +606,30 @@ async def _download_sequential_resumable(client, file, tmp_path: Path, known_siz
             dc_id=dc_id,
         ):
             fh.write(chunk)
+            resume.fsync_file(fh)
             received += len(chunk)
             if progress_cb:
                 progress_cb(received, known_size or 0)
     return received
+
+
+async def _download_one_chunk(client, file, offset: int, length: int, known_size: int, dc_id=None) -> bytes:
+    """Fetch exactly one chunk starting at *offset*."""
+    data = bytearray()
+    async for part in client.iter_download(
+        file,
+        offset=offset,
+        chunk_size=_CHUNK_SIZE,
+        request_size=_CHUNK_SIZE,
+        file_size=known_size,
+        dc_id=dc_id,
+        limit=1,
+    ):
+        data.extend(part)
+        break
+    if len(data) < length:
+        raise IOError(f"short chunk at offset {offset}: got {len(data)} bytes, expected {length}")
+    return bytes(data[:length])
 
 
 async def _download_parallel_chunks(
@@ -590,44 +637,90 @@ async def _download_parallel_chunks(
     n_workers: int = _PARALLEL_WORKERS,
     dc_id=None,
 ):
-    """Download a large file using N interleaved chunk-download coroutines.
+    """Download a large file in 128 KiB chunks and resume missing offsets.
 
-    Each worker i fetches chunks at offsets: i*C, i*C + stride, i*C + 2*stride, …
-    where stride = n_workers * chunk_size.  Workers write directly into a
-    pre-allocated file using seek, which is safe in asyncio (single-threaded —
-    no seek/write pair is ever interrupted by another coroutine).
+    Completed offsets are recorded in ``{tmp}.progress`` so an interrupted
+    run, including an unexpected shutdown, only fetches the holes.
     """
     chunk_size = _CHUNK_SIZE
-    stride = n_workers * chunk_size
+    state = resume.load_state(tmp_path)
+    done: set[int] = set()
+    reusable = (
+        resume.parallel_state_matches(state, known_size, chunk_size, n_workers)
+        and tmp_path.exists()
+        and tmp_path.stat().st_size == known_size
+    )
+    if reusable:
+        done = {int(offset) for offset in (state.get("done") or [])}
+        resumed = resume.completed_bytes(done, known_size, chunk_size)
+        if resumed:
+            log(
+                f"    [RESUME] {tmp_path.name}: "
+                f"{_fmt_size(resumed)}/{_fmt_size(known_size)} already on disk"
+            )
+    else:
+        resume.clear_resume_files(tmp_path)
+        with open(tmp_path, "wb") as fh:
+            fh.seek(known_size - 1)
+            fh.write(b"\x00")
+            resume.fsync_file(fh)
+        resume.save_state(
+            tmp_path,
+            {
+                "mode": "parallel",
+                "size": known_size,
+                "chunk_size": chunk_size,
+                "workers": n_workers,
+                "done": [],
+            },
+        )
 
-    # Pre-allocate so every worker can seek-write at arbitrary offsets.
-    with open(tmp_path, "wb") as fh:
-        fh.seek(known_size - 1)
-        fh.write(b"\x00")
+    received = resume.completed_bytes(done, known_size, chunk_size)
+    if progress_cb and received:
+        progress_cb(received, known_size)
 
-    received_per_worker = [0] * n_workers
+    pending: asyncio.Queue[int] = asyncio.Queue()
+    for offset in resume.all_chunk_offsets(known_size, chunk_size):
+        if offset not in done:
+            pending.put_nowait(offset)
 
-    with open(tmp_path, "r+b") as fh:
-        async def _worker(wid: int):
-            current_offset = wid * chunk_size
-            async for chunk in client.iter_download(
-                file,
-                offset=current_offset,
-                stride=stride,
-                chunk_size=chunk_size,
-                request_size=chunk_size,
-                file_size=known_size,
-                dc_id=dc_id,
-            ):
-                fh.seek(current_offset)
-                fh.write(chunk)
-                received_per_worker[wid] += len(chunk)
+    write_lock = asyncio.Lock()
+
+    async def _worker():
+        nonlocal received
+        while True:
+            try:
+                offset = pending.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            length = resume.chunk_length(offset, known_size, chunk_size)
+            chunk = await _download_one_chunk(
+                client, file, offset, length, known_size, dc_id=dc_id
+            )
+            async with write_lock:
+                with open(tmp_path, "r+b") as fh:
+                    fh.seek(offset)
+                    fh.write(chunk)
+                    resume.fsync_file(fh)
+                done.add(offset)
+                received = resume.completed_bytes(done, known_size, chunk_size)
+                resume.save_state(
+                    tmp_path,
+                    {
+                        "mode": "parallel",
+                        "size": known_size,
+                        "chunk_size": chunk_size,
+                        "workers": n_workers,
+                        "done": sorted(done),
+                    },
+                )
                 if progress_cb:
-                    progress_cb(sum(received_per_worker), known_size)
-                current_offset += stride
+                    progress_cb(received, known_size)
 
-        await asyncio.gather(*[_worker(i) for i in range(n_workers)])
-    return sum(received_per_worker)
+    worker_count = min(n_workers, max(1, pending.qsize()))
+    if pending.qsize():
+        await asyncio.gather(*[_worker() for _ in range(worker_count)])
+    return received
 
 
 async def _download_media(
@@ -721,6 +814,7 @@ async def _download_media(
     if dest_path.exists():
         cached_size = dest_path.stat().st_size
         if cached_size > 0 and (known_size is None or cached_size == known_size):
+            resume.clear_resume_files(tmp_path)
             return str(dest_path.relative_to(media_dir)), None
         else:
             log(f"    [WARN] Cached file size mismatch for msg {message.id}, re-downloading …")
@@ -769,8 +863,6 @@ async def _download_media(
                 tmp_path.write_bytes(source.inline_bytes)
                 received = len(source.inline_bytes)
             elif use_parallel:
-                if tmp_path.exists():
-                    tmp_path.unlink()
                 received = await _download_parallel_chunks(
                     client, source.file, tmp_path, known_size, progress,
                     dc_id=getattr(source, "dc_id", None),
@@ -783,11 +875,11 @@ async def _download_media(
             progress_end()
             _assert_download_complete(tmp_path, known_size, received)
             tmp_path.rename(dest_path)
+            resume.clear_resume_files(tmp_path)
             return str(dest_path.relative_to(media_dir)), None
         except (KeyboardInterrupt, asyncio.CancelledError):
             progress_end()
-            if tmp_path.exists():
-                tmp_path.unlink()
+            log("    [RESUME] Partial file kept; the next run will continue from saved chunks.")
             raise
         except FloodWaitError as e:
             progress_end()
@@ -797,34 +889,22 @@ async def _download_media(
             if e.errno in (errno.ENOSPC, errno.EDQUOT):
                 progress_end()
                 log("    [DISK] Write failed because free space dropped below the reserve. Pausing …")
-                if tmp_path.exists() and use_parallel:
-                    tmp_path.unlink()
                 await _wait_for_disk_space(media_dir, cfg)
                 continue
             progress_end()
             attempt += 1
             wait = min(RETRY_BASE_DELAY * (2 ** (attempt - 1)), RETRY_MAX_DELAY)
             log(f"    [RETRY] Network error on media download (attempt {attempt}): {e}")
-            if use_parallel:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-                log(f"    [RETRY] Restarting in {wait}s …")
-            else:
-                resume_from = tmp_path.stat().st_size if tmp_path.exists() else 0
-                log(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
+            resume_from = _resume_bytes_on_disk(tmp_path, known_size, use_parallel)
+            log(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
             await asyncio.sleep(wait)
         except _NETWORK_ERRORS as e:
             progress_end()
             attempt += 1
             wait = min(RETRY_BASE_DELAY * (2 ** (attempt - 1)), RETRY_MAX_DELAY)
             log(f"    [RETRY] Network error on media download (attempt {attempt}): {e}")
-            if use_parallel:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-                log(f"    [RETRY] Restarting in {wait}s …")
-            else:
-                resume_from = tmp_path.stat().st_size if tmp_path.exists() else 0
-                log(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
+            resume_from = _resume_bytes_on_disk(tmp_path, known_size, use_parallel)
+            log(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
             await asyncio.sleep(wait)
         except Exception as exc:
             progress_end()
@@ -837,6 +917,7 @@ async def _download_media(
                     progress_end()
                     _assert_download_complete(tmp_path, known_size, received)
                     tmp_path.rename(dest_path)
+                    resume.clear_resume_files(tmp_path)
                     return str(dest_path.relative_to(media_dir)), None
                 except FloodWaitError as flood:
                     log(f"    [FLOOD] Rate limited, waiting {flood.seconds}s …")
@@ -844,8 +925,6 @@ async def _download_media(
                     continue
                 except Exception as cdn_exc:
                     exc = cdn_exc
-            if tmp_path.exists():
-                tmp_path.unlink()
             reason = f"failed:{type(exc).__name__}:{exc}"[:200]
             log(f"    [WARN] Failed to download media for msg {message.id}: {exc}")
             log(f"    [WARN] Marked '{reason}' — the repair pass will retry it next run.")

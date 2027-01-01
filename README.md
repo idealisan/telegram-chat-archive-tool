@@ -16,6 +16,7 @@ database and media directory.
 - Expands linked album/grouped messages so every photo/video in the group is saved
 - Reuses already-downloaded media when the same Telegram file appears again in forwards, repeats, or full scans
 - Starts from the **oldest** message; fully resumable if interrupted (resume cursor is stored per dialog)
+- Large files resume at 128 KiB chunk level: finished fragments stay on disk across crashes, Ctrl+C, and restarts
 - One shared database for all dialogs, namespaced by peer (`me`, `user:<id>`, `chat:<id>`, `channel:<id>`); old Saved-Messages-only databases migrate automatically
 - Repair pass on every run: previously failed media downloads and link resolutions are retried automatically — no file is ever silently skipped (`media_status` tracks `failed:*` / `skipped:*` / `gone` per row)
 - Optional full-history scan mode to backfill missed messages without clearing old data
@@ -103,7 +104,7 @@ To re-index files you moved on disk (scoped to one dialog, `me` by default):
 
 The first run will ask for your phone number and a Telegram login code (standard MTProto auth). The session is saved locally so subsequent runs skip authentication. If Telegram invalidates that session because it was used from multiple IP addresses, the tool clears the broken session and asks you to log in again.
 
-Interrupt at any time with **q** or **Ctrl+C** — progress is saved automatically after every message.
+Interrupt at any time with **q** or **Ctrl+C** — message progress is saved after every message, and unfinished media keeps its completed chunks for the next run.
 
 ## Config reference (`.env`, see `.env.example`)
 
