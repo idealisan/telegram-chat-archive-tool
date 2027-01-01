@@ -6,8 +6,10 @@ database and media directory.
 
 ## Features
 
-- Interactive dialog picker: live keyword search, `↑`/`↓` to move, `Enter` to confirm, `Esc` to cancel (prompt_toolkit)
+- Full-screen Textual TUI: dialog picker, date-range picker, live download dashboard, login/confirm dialogs
+- Interactive dialog picker: live keyword search, `↑`/`↓` to move, `Enter` to confirm, `Esc` to cancel
 - After picking a dialog, choose full history or an inclusive local-time range
+- `--peer` / `--from` / `--to` skip the matching setup screens and enter the running dashboard directly; the TUI stays interactive
 - Saves all messages (text, media metadata) of the selected dialog to SQLite
 - Downloads media files (photos, videos, documents, audio, voice, stickers, animations)
 - Resolves Telegram message links (`t.me`, `telegram.me`, `telegram.dog`) — fetches and saves the *linked* message content; tracking is controlled by `RESOLVE_TME_LINKS` and follows one hop
@@ -43,8 +45,11 @@ API_HASH=your_api_hash_here
 .venv/bin/python main.py [--env .env] [--peer @someone] [--full-scan] [--from TIME] [--to TIME]
 ```
 
-Without `--peer`, startup shows the dialog picker: type to filter by name,
+On a terminal, `python main.py` opens the full-screen TUI. Without `--peer`,
+startup shows the dialog picker: type to filter by name,
 username or ID, move with `↑`/`↓`, confirm with `Enter`, cancel with `Esc`.
+During download the dashboard shows progress, status, and logs; `q` or `Ctrl+C`
+stops and keeps saved progress.
 Tips:
 
 - The `@` is optional (`alice` and `@alice` both match); pasting a
@@ -56,8 +61,9 @@ Tips:
   never joined), typing its `@username`, numeric ID, or `t.me/c/…` link
   offers a `⟶ 直接打开` row that opens it directly via the API.
   (`t.me/+…` invite links can't be opened this way — join first.)
-  With `--peer` (username, phone, numeric ID, or `me`) the picker is skipped —
-  useful for scripts and cron jobs.
+  With `--peer` (username, phone, numeric ID, or `me`) the picker is skipped
+  and the TUI opens on the download dashboard. A non-TTY run also requires
+  `--peer` and falls back to plain-text logs for scripts and cron jobs.
 - After an interactive dialog selection, a second screen asks for the download
   window: **全部历史** or **指定起止时间**. Times use the machine local timezone.
   Date-only values cover the whole day (`2024-05-01` → `2024-05-01 00:00:00`
@@ -97,7 +103,7 @@ To re-index files you moved on disk (scoped to one dialog, `me` by default):
 
 The first run will ask for your phone number and a Telegram login code (standard MTProto auth). The session is saved locally so subsequent runs skip authentication. If Telegram invalidates that session because it was used from multiple IP addresses, the tool clears the broken session and asks you to log in again.
 
-Interrupt at any time with **Ctrl+C** — progress is saved automatically after every message.
+Interrupt at any time with **q** or **Ctrl+C** — progress is saved automatically after every message.
 
 ## Config reference (`.env`, see `.env.example`)
 

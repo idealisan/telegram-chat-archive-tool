@@ -3,15 +3,13 @@
 import asyncio
 import errno
 import mimetypes
-import shutil
-import sys
 import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 from telethon import TelegramClient
-from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
+from telethon.errors import AuthKeyDuplicatedError, FloodWaitError, SessionPasswordNeededError
 from telethon.tl.types import (
     Channel,
     Chat,
@@ -38,6 +36,7 @@ except ImportError:  # pragma: no cover - private Telethon symbol
 
 import db
 import utils
+from reporter import confirm, log, message_progress_line, progress, progress_end, prompt, status
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +111,7 @@ def _fmt_size(n: int) -> str:
 
 
 def _make_progress_callback(total: int | None, filename: str):
-    """Return a Telethon progress_callback that rewrites a single status line."""
+    """Return a Telethon progress_callback that reports through the reporter."""
     start = time.monotonic()
     last: dict = {
         "received": 0,
@@ -132,35 +131,13 @@ def _make_progress_callback(total: int | None, filename: str):
             last["t"] = now
             return
 
-        # Speed: bytes since the last displayed update, not every callback.
         shown_dt = now - last["shown_t"]
         speed = (received - last["shown_received"]) / shown_dt if shown_dt > 0 else 0
         last["received"] = received
         last["t"] = now
         last["shown_received"] = received
         last["shown_t"] = now
-
-        speed_str = f"{_fmt_size(int(speed))}/s" if speed > 0 else "-- B/s"
-
-        if size_total:
-            pct = received / size_total * 100
-            done = int(pct / 5)               # 20-char bar
-            bar = "█" * done + "░" * (20 - done)
-            line = (
-                f"    ↳ {bar} {pct:5.1f}%  "
-                f"{_fmt_size(received)}/{_fmt_size(size_total)}  "
-                f"{speed_str}  [{filename}]"
-            )
-        else:
-            line = (
-                f"    ↳ {_fmt_size(received)} downloaded  "
-                f"{speed_str}  [{filename}]"
-            )
-
-        # Truncate to terminal width so the line never wraps
-        width = min(120, shutil.get_terminal_size(fallback=(120, 24)).columns)
-        sys.stdout.write("\r" + line[:width].ljust(width))
-        sys.stdout.flush()
+        progress(received, size_total or None, speed, filename)
 
     return callback
 
@@ -193,13 +170,13 @@ async def _wait_for_disk_space(
         if utils.disk_space_ok(media_dir, min_percent, min_gb):
             return
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        print(
+        log(
             f"[DISK] {stamp} Low disk space: "
             f"{utils.disk_space_summary(media_dir, min_percent, min_gb)}. "
             f"Downloads paused — rechecking in {poll_seconds}s … "
             f"(Ctrl+C to abort)",
-            flush=True,
         )
+        status(phase="disk-wait", detail=utils.disk_space_summary(media_dir, min_percent, min_gb))
         await asyncio.sleep(poll_seconds)
 
 
@@ -213,7 +190,7 @@ def _cleanup_tmp_files(media_dir: str):
         except OSError:
             pass
     if count:
-        print(f"[STARTUP] Removed {count} incomplete .tmp file(s) from a previous run.")
+        log(f"[STARTUP] Removed {count} incomplete .tmp file(s) from a previous run.")
 
 
 def _require_proxy_support(proxy) -> None:
@@ -234,13 +211,45 @@ def _build_client(cfg: dict) -> TelegramClient:
     proxy = utils.parse_proxy(cfg.get("proxy"))
     _require_proxy_support(proxy)
     if proxy:
-        print(f"[NET] Using proxy {proxy[0]}://{proxy[1]}:{proxy[2]}")
+        log(f"[NET] Using proxy {proxy[0]}://{proxy[1]}:{proxy[2]}")
     return TelegramClient(
         cfg["session_name"],
         cfg["api_id"],
         cfg["api_hash"],
         proxy=proxy,
     )
+
+
+def _looks_like_bot_token(value: str) -> bool:
+    token = (value or "").strip()
+    if ":" not in token:
+        return False
+    left, right = token.split(":", 1)
+    return left.isdigit() and len(right) >= 20
+
+
+async def ensure_authorized(client: TelegramClient) -> None:
+    """Connect and, if needed, run an interactive login through the reporter."""
+    if not client.is_connected():
+        await client.connect()
+    if await client.is_user_authorized():
+        return
+
+    log("[AUTH] Telegram login required.")
+    identity = (await prompt("Phone number or bot token: ")).strip()
+    if not identity:
+        raise RuntimeError("Login cancelled: empty phone number / bot token.")
+    if _looks_like_bot_token(identity):
+        await client.sign_in(bot_token=identity)
+        return
+
+    await client.send_code_request(identity)
+    code = (await prompt("Login code: ")).strip()
+    try:
+        await client.sign_in(identity, code)
+    except SessionPasswordNeededError:
+        password = await prompt("Two-factor password: ", password=True)
+        await client.sign_in(password=password)
 
 
 def _session_db_path(session_name: str) -> Path:
@@ -265,17 +274,17 @@ def _delete_session_files(session_name: str) -> None:
 
 async def _reauthorize_client(client: TelegramClient, cfg: dict, *, startup: bool) -> TelegramClient:
     phase = "startup" if startup else "download"
-    print(
+    log(
         f"[AUTH] Telegram invalidated the saved session during {phase} because it "
         "was used from multiple IP addresses."
     )
     await client.disconnect()
     client.session.delete()
     _delete_session_files(cfg["session_name"])
-    print("[AUTH] Local session cleared. Please log in again when prompted.")
+    log("[AUTH] Local session cleared. Please log in again when prompted.")
 
     new_client = _build_client(cfg)
-    await new_client.start()
+    await ensure_authorized(new_client)
     return new_client
 
 
@@ -654,7 +663,7 @@ async def _download_media(
         source = _resolve_download_source(message)
     except Exception as exc:
         reason = f"failed:{type(exc).__name__}:{exc}"[:200]
-        print(f"    [WARN] Failed to resolve media source for msg {message.id}: {exc}")
+        log(f"    [WARN] Failed to resolve media source for msg {message.id}: {exc}")
         return None, reason
 
     # Check file size limit
@@ -662,7 +671,7 @@ async def _download_media(
     if max_mb is not None:
         size = source.known_size
         if size is not None and size > max_mb * 1024 * 1024:
-            print(f"    [SKIP] Media too large ({size / 1024 / 1024:.1f} MB > {max_mb} MB)")
+            log(f"    [SKIP] Media too large ({size / 1024 / 1024:.1f} MB > {max_mb} MB)")
             return None, "skipped:size"
 
     date_str = message.date.strftime("%Y-%m") if message.date else "unknown"
@@ -714,7 +723,7 @@ async def _download_media(
         if cached_size > 0 and (known_size is None or cached_size == known_size):
             return str(dest_path.relative_to(media_dir)), None
         else:
-            print(f"    [WARN] Cached file size mismatch for msg {message.id}, re-downloading …")
+            log(f"    [WARN] Cached file size mismatch for msg {message.id}, re-downloading …")
             dest_path.unlink()
 
     # Check search_paths — user may have moved files to free up space.
@@ -731,13 +740,13 @@ async def _download_media(
             for candidate in Path(search_dir).rglob(f"{message.id}_*{ext}"):
                 if candidate.is_file():
                     if known_size is None or candidate.stat().st_size == known_size:
-                        print(f"    [FOUND] Located in search path: {candidate}")
+                        log(f"    [FOUND] Located in search path: {candidate}")
                         return _store_path(candidate), None
         ns_base = Path(search_dir) / namespace if namespace else Path(search_dir)
         candidate = ns_base / (subfolder or media_type) / date_str / filename
         if candidate.is_file():
             if known_size is None or candidate.stat().st_size == known_size:
-                print(f"    [FOUND] Located in search path: {candidate}")
+                log(f"    [FOUND] Located in search path: {candidate}")
                 return _store_path(candidate), None
 
     await _wait_for_disk_space(media_dir, cfg)
@@ -750,7 +759,7 @@ async def _download_media(
         and known_size >= _PARALLEL_THRESHOLD_MB * 1024 * 1024
     )
     if use_parallel:
-        print(f"    ↳ parallel ({_PARALLEL_WORKERS} workers)  [{filename}]")
+        log(f"    ↳ parallel ({_PARALLEL_WORKERS} workers)  [{filename}]")
 
     attempt = 0
     while True:
@@ -771,68 +780,66 @@ async def _download_media(
                     client, source.file, tmp_path, known_size, progress,
                     dc_id=getattr(source, "dc_id", None),
                 )
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            progress_end()
             _assert_download_complete(tmp_path, known_size, received)
             tmp_path.rename(dest_path)
             return str(dest_path.relative_to(media_dir)), None
-        except KeyboardInterrupt:
-            sys.stdout.write("\n")
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            progress_end()
             if tmp_path.exists():
                 tmp_path.unlink()
             raise
         except FloodWaitError as e:
-            sys.stdout.write("\n")
-            print(f"    [FLOOD] Rate limited, waiting {e.seconds}s …")
+            progress_end()
+            log(f"    [FLOOD] Rate limited, waiting {e.seconds}s …")
             await asyncio.sleep(e.seconds + 1)
         except OSError as e:
             if e.errno in (errno.ENOSPC, errno.EDQUOT):
-                sys.stdout.write("\n")
-                print("    [DISK] Write failed because free space dropped below the reserve. Pausing …")
+                progress_end()
+                log("    [DISK] Write failed because free space dropped below the reserve. Pausing …")
                 if tmp_path.exists() and use_parallel:
                     tmp_path.unlink()
                 await _wait_for_disk_space(media_dir, cfg)
                 continue
-            sys.stdout.write("\n")
+            progress_end()
             attempt += 1
             wait = min(RETRY_BASE_DELAY * (2 ** (attempt - 1)), RETRY_MAX_DELAY)
-            print(f"    [RETRY] Network error on media download (attempt {attempt}): {e}")
+            log(f"    [RETRY] Network error on media download (attempt {attempt}): {e}")
             if use_parallel:
                 if tmp_path.exists():
                     tmp_path.unlink()
-                print(f"    [RETRY] Restarting in {wait}s …")
+                log(f"    [RETRY] Restarting in {wait}s …")
             else:
                 resume_from = tmp_path.stat().st_size if tmp_path.exists() else 0
-                print(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
+                log(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
             await asyncio.sleep(wait)
         except _NETWORK_ERRORS as e:
-            sys.stdout.write("\n")
+            progress_end()
             attempt += 1
             wait = min(RETRY_BASE_DELAY * (2 ** (attempt - 1)), RETRY_MAX_DELAY)
-            print(f"    [RETRY] Network error on media download (attempt {attempt}): {e}")
+            log(f"    [RETRY] Network error on media download (attempt {attempt}): {e}")
             if use_parallel:
                 if tmp_path.exists():
                     tmp_path.unlink()
-                print(f"    [RETRY] Restarting in {wait}s …")
+                log(f"    [RETRY] Restarting in {wait}s …")
             else:
                 resume_from = tmp_path.stat().st_size if tmp_path.exists() else 0
-                print(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
+                log(f"    [RETRY] Resuming from {_fmt_size(resume_from)} in {wait}s …")
             await asyncio.sleep(wait)
         except Exception as exc:
-            sys.stdout.write("\n")
+            progress_end()
             if _is_cdn_redirect(exc):
-                print(f"    [CDN] File is on a CDN, retrying via download_media …")
+                log(f"    [CDN] File is on a CDN, retrying via download_media …")
                 try:
                     received = await _download_via_telethon_media(
                         client, message, tmp_path, progress
                     )
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
+                    progress_end()
                     _assert_download_complete(tmp_path, known_size, received)
                     tmp_path.rename(dest_path)
                     return str(dest_path.relative_to(media_dir)), None
                 except FloodWaitError as flood:
-                    print(f"    [FLOOD] Rate limited, waiting {flood.seconds}s …")
+                    log(f"    [FLOOD] Rate limited, waiting {flood.seconds}s …")
                     await asyncio.sleep(flood.seconds + 1)
                     continue
                 except Exception as cdn_exc:
@@ -840,8 +847,8 @@ async def _download_media(
             if tmp_path.exists():
                 tmp_path.unlink()
             reason = f"failed:{type(exc).__name__}:{exc}"[:200]
-            print(f"    [WARN] Failed to download media for msg {message.id}: {exc}")
-            print(f"    [WARN] Marked '{reason}' — the repair pass will retry it next run.")
+            log(f"    [WARN] Failed to download media for msg {message.id}: {exc}")
+            log(f"    [WARN] Marked '{reason}' — the repair pass will retry it next run.")
             return None, reason
 
 
@@ -873,11 +880,11 @@ async def resolve_and_save(
     try:
         msgs = await client.get_messages(peer, ids=msg_id)
         if not msgs:
-            print(f"    [WARN] Could not resolve link {url}")
+            log(f"    [WARN] Could not resolve link {url}")
             return True
         linked_msg = msgs if not isinstance(msgs, list) else msgs[0]
         if linked_msg is None:
-            print(f"    [WARN] Linked message not found: {url}")
+            log(f"    [WARN] Linked message not found: {url}")
             return True
 
         peer_label = utils.safe_filename(str(peer), max_len=48) or "unknown"
@@ -948,22 +955,22 @@ async def resolve_and_save(
             db.save_resolved_message(db_path, target.key, source_message_id, str(peer), data)
 
         if len(linked_messages) > 1:
-            print(
+            log(
                 f"    [LINK] Saved album from {url} "
                 f"({len(linked_messages)} grouped messages)"
             )
         else:
-            print(f"    [LINK] Saved resolved content from {url}")
+            log(f"    [LINK] Saved resolved content from {url}")
         return all_ok
 
     except FloodWaitError as e:
-        print(f"    [FLOOD] Waiting {e.seconds}s for link resolution …")
+        log(f"    [FLOOD] Waiting {e.seconds}s for link resolution …")
         await asyncio.sleep(e.seconds + 1)
         return False
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         raise
     except Exception as exc:
-        print(f"    [WARN] Error resolving {url}: {exc}")
+        log(f"    [WARN] Error resolving {url}: {exc}")
         return False
 
 
@@ -1026,14 +1033,14 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
             if _row_in_download_range(row, date_from, date_to)
         ]
         if pending:
-            print(f"[REPAIR] Retrying {len(pending)} incomplete media download(s) …")
+            log(f"[REPAIR] Retrying {len(pending)} incomplete media download(s) …")
         for row in pending:
             msg_id = row["message_id"]
             try:
                 fetched = _single(await client.get_messages(target.ref, ids=msg_id))
                 if fetched is None:
                     db.set_message_media(db_path, target.key, msg_id, None, "gone")
-                    print(f"  [REPAIR] msg {msg_id}: source deleted, marked gone.")
+                    log(f"  [REPAIR] msg {msg_id}: source deleted, marked gone.")
                     continue
                 await _wait_for_disk_space(media_dir, cfg)
                 media_type = _get_media_type(fetched)
@@ -1044,19 +1051,19 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
                 db.set_message_media(db_path, target.key, msg_id, path, status)
                 if path:
                     counts["media_repaired"] += 1
-                    print(f"  [REPAIR] msg {msg_id}: recovered → {path}")
+                    log(f"  [REPAIR] msg {msg_id}: recovered → {path}")
                 elif (status or "").startswith("failed"):
                     counts["media_failed"] += 1
             except FloodWaitError as e:
-                print(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
+                log(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
                 await asyncio.sleep(e.seconds + 1)
             except _NETWORK_ERRORS as e:
-                print(f"  [REPAIR] Network error ({e}) — stopping repair, main loop continues; next run retries.")
+                log(f"  [REPAIR] Network error ({e}) — stopping repair, main loop continues; next run retries.")
                 break
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, asyncio.CancelledError):
                 raise
             except Exception as exc:
-                print(f"  [REPAIR] msg {msg_id}: still failing ({exc})")
+                log(f"  [REPAIR] msg {msg_id}: still failing ({exc})")
                 counts["media_failed"] += 1
             await asyncio.sleep(delay)
 
@@ -1070,7 +1077,7 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
             else []
         )
         if pending_res:
-            print(f"[REPAIR] Retrying {len(pending_res)} incomplete linked media download(s) …")
+            log(f"[REPAIR] Retrying {len(pending_res)} incomplete linked media download(s) …")
         for row in pending_res:
             src, peer_raw, mid = row["source_message_id"], row["peer"], row["message_id"]
             try:
@@ -1093,15 +1100,15 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
                 elif (status or "").startswith("failed"):
                     counts["media_failed"] += 1
             except FloodWaitError as e:
-                print(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
+                log(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
                 await asyncio.sleep(e.seconds + 1)
             except _NETWORK_ERRORS as e:
-                print(f"  [REPAIR] Network error ({e}) — stopping repair.")
+                log(f"  [REPAIR] Network error ({e}) — stopping repair.")
                 break
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, asyncio.CancelledError):
                 raise
             except Exception as exc:
-                print(f"  [REPAIR] linked {peer_raw}/{mid}: still failing ({exc})")
+                log(f"  [REPAIR] linked {peer_raw}/{mid}: still failing ({exc})")
                 counts["media_failed"] += 1
             await asyncio.sleep(delay)
 
@@ -1112,7 +1119,7 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
             if _row_in_download_range(row, date_from, date_to)
         ]
         if pending_links:
-            print(f"[REPAIR] Re-resolving {len(pending_links)} unresolved link message(s) …")
+            log(f"[REPAIR] Re-resolving {len(pending_links)} unresolved link message(s) …")
         for row in pending_links:
             try:
                 links = utils.extract_tme_links(row["text"] or "")
@@ -1139,15 +1146,15 @@ async def repair_incomplete(client, target, cfg: dict, *, date_from=None, date_t
                 else:
                     counts["links_failed"] += 1
             except FloodWaitError as e:
-                print(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
+                log(f"  [REPAIR] Flood wait {e.seconds}s, pausing repair …")
                 await asyncio.sleep(e.seconds + 1)
             except _NETWORK_ERRORS as e:
-                print(f"  [REPAIR] Network error ({e}) — stopping repair.")
+                log(f"  [REPAIR] Network error ({e}) — stopping repair.")
                 break
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, asyncio.CancelledError):
                 raise
             except Exception as exc:
-                print(f"  [REPAIR] links in msg {row['message_id']}: still failing ({exc})")
+                log(f"  [REPAIR] links in msg {row['message_id']}: still failing ({exc})")
                 counts["links_failed"] += 1
             await asyncio.sleep(delay)
 
@@ -1182,11 +1189,11 @@ async def run_download(
 
     client = _build_client(cfg)
     try:
-        await client.start()
+        await ensure_authorized(client)
     except AuthKeyDuplicatedError:
         client = await _reauthorize_client(client, cfg, startup=True)
-    print("[INFO] Connected to Telegram.")
-    print(f"[INFO] Target dialog: {target.label} [{target.key}]")
+    log("[INFO] Connected to Telegram.")
+    log(f"[INFO] Target dialog: {target.label} [{target.key}]")
 
     # --- Check for files moved/deleted off disk ---
     missing_count = db.get_missing_media_count(
@@ -1198,18 +1205,20 @@ async def run_download(
     )
     skip_missing = cfg.get("skip_missing_media", False)
     if missing_count and not skip_missing:
-        print(
+        log(
             f"\n[NOTICE] {missing_count} previously downloaded media file(s) are no longer "
             f"on disk (possibly moved to another machine)."
         )
-        answer = input("  Skip re-downloading them and keep existing DB records? [y/N]: ").strip().lower()
-        if answer == "y":
-            skip_missing = True
-            print("  [OK] Missing files will be skipped.")
+        skip_missing = await confirm(
+            "Skip re-downloading missing files and keep existing DB records?",
+            default_yes=False,
+        )
+        if skip_missing:
+            log("  [OK] Missing files will be skipped.")
         else:
-            print("  [OK] Missing files will be re-downloaded.")
+            log("  [OK] Missing files will be re-downloaded.")
     elif missing_count and skip_missing:
-        print(f"[INFO] {missing_count} media file(s) missing from disk — skipping (skip_missing_media=true).")
+        log(f"[INFO] {missing_count} media file(s) missing from disk — skipping (skip_missing_media=true).")
 
     repair_counts = {"media_repaired": 0, "media_failed": 0, "links_repaired": 0, "links_failed": 0}
     total = 0
@@ -1224,7 +1233,7 @@ async def run_download(
     highest_seen_id = persisted_resume_id
     full_scan_completed = False
     if range_mode:
-        print(
+        log(
             f"[INFO] Date range: "
             f"{utils.format_range_bound(date_from, empty='earliest')} → "
             f"{utils.format_range_bound(date_to, empty='latest')} "
@@ -1238,14 +1247,14 @@ async def run_download(
                 client, target, cfg, date_from=date_from, date_to=date_to
             )
         except AuthKeyDuplicatedError:
-            print()
+            log()
             client = await _reauthorize_client(client, cfg, startup=False)
-            print("[INFO] Connected to Telegram.")
+            log("[INFO] Connected to Telegram.")
             repair_counts = await repair_incomplete(
                 client, target, cfg, date_from=date_from, date_to=date_to
             )
         if repair_counts["media_repaired"] or repair_counts["links_repaired"]:
-            print(
+            log(
                 f"[REPAIR] Recovered {repair_counts['media_repaired']} media file(s), "
                 f"{repair_counts['links_repaired']} link(s)."
             )
@@ -1254,7 +1263,7 @@ async def run_download(
             try:
                 # Reconnect if client dropped
                 if not client.is_connected():
-                    print("[RECONNECT] Connecting to Telegram …")
+                    log("[RECONNECT] Connecting to Telegram …")
                     await client.connect()
 
                 # Read fresh resume cursor (updated after every message)
@@ -1263,24 +1272,24 @@ async def run_download(
                 )
                 if range_mode:
                     if min_id:
-                        print(
+                        log(
                             f"[INFO] Date-range scan of '{target.label}' "
                             f"resuming in-memory from message ID > {min_id}"
                         )
                     else:
-                        print(
+                        log(
                             f"[INFO] Date-range scan of '{target.label}' "
                             f"from the oldest message in range."
                         )
                 elif full_scan:
                     if min_id:
-                        print(f"[INFO] Full scan of '{target.label}' resuming in-memory from message ID > {min_id}")
+                        log(f"[INFO] Full scan of '{target.label}' resuming in-memory from message ID > {min_id}")
                     else:
-                        print(f"[INFO] Full scan enabled — scanning '{target.label}' from the oldest message.")
+                        log(f"[INFO] Full scan enabled — scanning '{target.label}' from the oldest message.")
                 elif min_id:
-                    print(f"[INFO] Resuming '{target.label}' from message ID > {min_id}")
+                    log(f"[INFO] Resuming '{target.label}' from message ID > {min_id}")
                 else:
-                    print(f"[INFO] Starting '{target.label}' from the oldest message.")
+                    log(f"[INFO] Starting '{target.label}' from the oldest message.")
 
                 iter_kwargs = {
                     "reverse": True,
@@ -1307,14 +1316,14 @@ async def run_download(
                     # is freed, with no manual rerun needed.
                     if total % 50 == 0:
                         if not _disk_space_ok(media_dir, cfg):
-                            print(
+                            log(
                                 f"\n[DISK] Disk space too low: "
                                 f"{utils.disk_space_summary(media_dir, min_percent, min_gb)}. Pausing …"
                             )
                             await _wait_for_disk_space(media_dir, cfg)
-                            print("[DISK] Space freed, resuming …")
+                            log("[DISK] Space freed, resuming …")
                         if total % 500 == 0 and total > 0:
-                            print(
+                            log(
                                 f"[INFO] {total} messages processed, "
                                 f"{utils.free_space_gb(media_dir):.1f} GB free …"
                             )
@@ -1335,8 +1344,13 @@ async def run_download(
                     media_type = _get_media_type(message)
                     data["media_fingerprint"] = _get_media_fingerprint(message)
                     date_str = message.date.strftime("%Y-%m-%d") if message.date else "?"
-                    text_preview = (data.get("text") or "")[:50].replace("\n", " ")
-                    print(f"  [{total+1}] ID={message.id} {date_str} [{media_type or 'text'}] {text_preview}", flush=True)
+                    log(message_progress_line(total + 1, message.id, date_str, media_type))
+                    status(
+                        phase="download",
+                        processed=total + 1,
+                        message_id=message.id,
+                        media_type=media_type or "text",
+                    )
                     data["media_type"] = media_type
                     data["is_link_resolved"] = False
                     data["resolved_from_url"] = None
@@ -1413,27 +1427,27 @@ async def run_download(
                     full_scan_completed = True
                 break
 
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, asyncio.CancelledError):
                 raise  # let outer handler print summary
 
             except AuthKeyDuplicatedError:
-                print()
+                log()
                 client = await _reauthorize_client(client, cfg, startup=False)
                 reconnect_attempt = 0
-                print("[INFO] Connected to Telegram.")
+                log("[INFO] Connected to Telegram.")
 
             except FloodWaitError as e:
-                print(f"\n[FLOOD] Rate limited, waiting {e.seconds}s …")
+                log(f"\n[FLOOD] Rate limited, waiting {e.seconds}s …")
                 await asyncio.sleep(e.seconds + 1)
 
             except _NETWORK_ERRORS as e:
                 reconnect_attempt += 1
                 if MAX_RETRIES and reconnect_attempt > MAX_RETRIES:
-                    print(f"\n[ERROR] Network error after {MAX_RETRIES} retries: {e}")
+                    log(f"\n[ERROR] Network error after {MAX_RETRIES} retries: {e}")
                     return
                 wait = min(RETRY_BASE_DELAY * (2 ** (reconnect_attempt - 1)), RETRY_MAX_DELAY)
-                print(f"\n[RECONNECT] Network error (attempt {reconnect_attempt}): {e}")
-                print(f"[RECONNECT] Waiting {wait}s then reconnecting …")
+                log(f"\n[RECONNECT] Network error (attempt {reconnect_attempt}): {e}")
+                log(f"[RECONNECT] Waiting {wait}s then reconnecting …")
                 await asyncio.sleep(wait)
 
             except Exception as e:
@@ -1442,28 +1456,28 @@ async def run_download(
                 if any(k in ename for k in ("Disconnect", "Connection", "Network", "Timeout")):
                     reconnect_attempt += 1
                     wait = min(RETRY_BASE_DELAY * (2 ** (reconnect_attempt - 1)), RETRY_MAX_DELAY)
-                    print(f"\n[RECONNECT] {ename} (attempt {reconnect_attempt}), waiting {wait}s …")
+                    log(f"\n[RECONNECT] {ename} (attempt {reconnect_attempt}), waiting {wait}s …")
                     await asyncio.sleep(wait)
                 else:
                     raise
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         if hold_cursor:
-            print(
+            log(
                 "\n[INFO] Interrupted. Backfilled messages were kept, "
                 "but the incremental resume cursor was not advanced."
             )
         else:
-            print("\n[INFO] Interrupted. Progress saved (last message ID stored).")
+            log("\n[INFO] Interrupted. Progress saved (last message ID stored).")
     finally:
         if hold_cursor and not full_scan_completed:
-            print(
+            log(
                 "\n[INFO] Scan interrupted before completion. "
                 "Existing resume cursor was left unchanged."
             )
         stats = db.get_stats(db_path, target.key)
         if link_tracking:
-            print(
+            log(
                 f"\n[DONE] Session summary for '{target.label}' [{target.key}]:\n"
                 f"  Messages in DB   : {stats['total_messages']}\n"
                 f"  With media       : {stats['with_media']}\n"
@@ -1476,7 +1490,7 @@ async def run_download(
                 f"{stats['unresolved_links']} links"
             )
         else:
-            print(
+            log(
                 f"\n[DONE] Session summary for '{target.label}' [{target.key}]:\n"
                 f"  Messages in DB   : {stats['total_messages']}\n"
                 f"  With media       : {stats['with_media']}\n"
